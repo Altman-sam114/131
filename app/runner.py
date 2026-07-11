@@ -1,0 +1,1388 @@
+"""Task runner implementations for simulator, local subprocess, and kubectl modes."""
+
+from __future__ import annotations
+
+import os
+import platform
+import queue
+import shlex
+import signal
+import subprocess
+import threading
+import time
+from uuid import uuid4
+
+from .config import Settings
+from .kubernetes import KubectlRunner, manifest_json, recovery_command
+from .docker_runner import make_executor, MockDockerExecutor, DockerExecutor
+from .mac_worker import MacWorkerClient, MacWorkerError
+from .session_policy import (
+    RECOVERABLE_EXIT_CODES,
+    RECOVERABLE_HTTP_STATUSES,
+    SessionAnomaly,
+    SessionHealthPolicy,
+    detect_completion_signal,
+    detect_goal_resume_required,
+    detect_http_status,
+    detect_recoverable_error,
+    detect_retry_after,
+    detect_session_id,
+    detect_stale_goal,
+    detect_text_anomaly,
+    incremental_log_lines,
+)
+from .throughput_scheduler import ThroughputScheduler
+from .models import Task, TaskNotFound, TaskStatus
+from .state import TaskStore
+
+MODEL_NAME_MAP = {
+    "5.5": "gpt-5.5",
+    "5.4": "gpt-5.4",
+    "5.4mini": "gpt-5.4-mini",
+    "gpt-5.6-luna": "gpt-5.6-luna",
+    "gpt-5.6-sol": "gpt-5.6-sol",
+    "gpt-5.6-terra": "gpt-5.6-terra",
+}
+REASONING_EFFORTS = {"low", "medium", "high", "xhigh"}
+
+
+def pod_unschedulable(pod: dict) -> str:
+    status = pod.get("status", {}) if isinstance(pod, dict) else {}
+    for condition in status.get("conditions") or []:
+        if condition.get("type") == "PodScheduled" and condition.get("status") == "False" and condition.get("reason") == "Unschedulable":
+            return str(condition.get("message") or "pod unschedulable")
+    return ""
+
+
+def runtime_patch(**kwargs) -> dict:
+    return {"runtime": {key: value for key, value in kwargs.items() if value is not None}}
+
+
+def mapped_model(value: str | None) -> str:
+    raw = str(value or "5.5")
+    return MODEL_NAME_MAP.get(raw, raw)
+
+
+def managed_codex_command(command: str, model: str | None, reasoning_effort: str | None = "high", fast_mode: bool = False) -> str:
+    result = command.strip()
+    if not result:
+        return result
+    effort = str(reasoning_effort or "high").lower()
+    if effort not in REASONING_EFFORTS:
+        effort = "high"
+    service_tier = "fast" if fast_mode else "default"
+    try:
+        argv = shlex.split(result)
+    except ValueError:
+        return result
+    if not argv or argv[0] != "codex":
+        return result
+
+    cleaned: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in {"-m", "--model"} and index + 1 < len(argv):
+            index += 2
+            continue
+        if arg.startswith("--model="):
+            index += 1
+            continue
+        if arg in {"-c", "--config"} and index + 1 < len(argv):
+            config_value = argv[index + 1]
+            if config_value.startswith(("model_reasoning_effort=", "service_tier=")):
+                index += 2
+                continue
+        if arg.startswith(("--config=model_reasoning_effort=", "--config=service_tier=")):
+            index += 1
+            continue
+        cleaned.append(arg)
+        index += 1
+    argv = cleaned
+    is_exec = len(argv) >= 2 and argv[1] == "exec"
+    is_resume = len(argv) >= 3 and argv[1:3] == ["exec", "resume"]
+    tuning_args = [
+        "--model", mapped_model(model),
+        "--config", f'model_reasoning_effort="{effort}"',
+        "--config", f'service_tier="{service_tier}"',
+    ]
+    if is_resume:
+        insert_at = argv.index("--last") if "--last" in argv else argv.index("-") if "-" in argv else len(argv)
+        argv[insert_at:insert_at] = tuning_args
+    else:
+        argv.extend(tuning_args)
+
+    if is_exec:
+        if "--skip-git-repo-check" not in argv:
+            argv.append("--skip-git-repo-check")
+        if is_resume:
+            if "--dangerously-bypass-approvals-and-sandbox" not in argv:
+                argv.append("--dangerously-bypass-approvals-and-sandbox")
+        elif "--sandbox" not in argv and "--dangerously-bypass-approvals-and-sandbox" not in argv:
+            argv.extend(["--sandbox", "danger-full-access"])
+    else:
+        if "--ask-for-approval" not in argv:
+            argv.extend(["--ask-for-approval", "never"])
+        if "--sandbox" not in argv and "--dangerously-bypass-approvals-and-sandbox" not in argv:
+            argv.extend(["--sandbox", "danger-full-access"])
+    return shlex.join(argv)
+
+
+def local_mac_codex_command(command: str) -> str:
+    """Keep the native macOS runner inside Codex's workspace Seatbelt profile."""
+    if command.startswith("codex ") or command == "codex":
+        if command.startswith("codex exec resume"):
+            return command.replace("--dangerously-bypass-approvals-and-sandbox", "").replace("  ", " ").strip()
+        command = command.replace("--dangerously-bypass-approvals-and-sandbox", "--sandbox workspace-write")
+        return command.replace("--sandbox danger-full-access", "--sandbox workspace-write")
+    return command
+
+
+def windows_command_line(command: str) -> str:
+    """Normalize managed Codex arguments for cmd.exe quoting rules."""
+    try:
+        return subprocess.list2cmdline(shlex.split(command))
+    except ValueError:
+        return command
+
+
+def default_resume_command(prompt: str) -> str:
+    return "/goal resume" if "/goal" in prompt.lower() else "/resume"
+
+
+def is_continuous_goal_task(task: Task) -> bool:
+    prompt = task.prompt.lower()
+    resume_command = str(task.metadata.get("resume_command") or "").lower()
+    default_enabled = "/goal" in prompt or resume_command.startswith("/goal")
+    return bool(task.metadata.get("auto_continue_goal", default_enabled)) and default_enabled
+
+
+class TaskManager:
+    def __init__(self, settings: Settings, store: TaskStore) -> None:
+        self.settings = settings
+        self.store = store
+        self._kubectl = KubectlRunner(settings)
+        self._docker_exec = make_executor(settings, force_mock=settings.docker_mock)
+        mac_worker_token = settings.mac_worker_token
+        if not mac_worker_token and settings.mac_worker_token_file and settings.mac_worker_token_file.exists():
+            mac_worker_token = settings.mac_worker_token_file.read_text(encoding="utf-8").strip()
+        self._mac_worker = MacWorkerClient(settings.mac_worker_socket, token=mac_worker_token)
+        self._session_policy = SessionHealthPolicy(settings.session_stall_timeout_seconds)
+        self._session_health_stop = threading.Event()
+        self._throughput_sched = ThroughputScheduler(
+            max_concurrent=settings.throughput_max_concurrent,
+            min_concurrent=settings.throughput_min_concurrent,
+            beast_mode=settings.throughput_beast_mode,
+        )
+        self._docker_watchers: dict[str, threading.Event] = {}
+        self._stops: dict[str, threading.Event] = {}
+        self._processes: dict[str, subprocess.Popen[str]] = {}
+        self._lock = threading.RLock()
+        threading.Thread(target=self._session_health_loop, daemon=True).start()
+
+    def create_task_record(self, data: dict) -> Task:
+        title = str(data.get("title") or data.get("name") or "untitled")
+        prompt = str(data.get("prompt") or "")
+        model = str(data.get("model") or "5.5")
+        reasoning_effort = str(data.get("reasoning_effort") or "high").lower()
+        if reasoning_effort not in REASONING_EFFORTS:
+            reasoning_effort = "high"
+        fast_mode = bool(data.get("fast_mode", False))
+        managed = bool(data.get("managed", True))
+        command = str(data.get("command") or self.settings.default_command)
+        if managed:
+            command = managed_codex_command(command, model, reasoning_effort, fast_mode)
+            if self.settings.mode == "local-mac":
+                command = local_mac_codex_command(command)
+            elif self.settings.mode == "local-win":
+                command = windows_command_line(command)
+        network = data.get("network") or {}
+        if not isinstance(network, dict):
+            network = {}
+        node = data.get("node") or {}
+        if not isinstance(node, dict):
+            node = {}
+        metadata = {
+            "command": command,
+            "network": network,
+            "node": node,
+            "codex_config": data.get("codex_config") if isinstance(data.get("codex_config"), dict) else {},
+            "workspace": data.get("workspace") if isinstance(data.get("workspace"), dict) else {},
+            "model": model,
+            "model_name": mapped_model(model),
+            "reasoning_effort": reasoning_effort,
+            "fast_mode": fast_mode,
+            "managed": managed,
+            "auto_restart": bool(data.get("auto_restart", self.settings.auto_restart_enabled)),
+            "recover_delay_seconds": int(60 if data.get("recover_delay_seconds") in (None, "") else data.get("recover_delay_seconds")),
+            "resume_command": str(data.get("resume_command") or default_resume_command(prompt)),
+            "cpu_limit": str(data.get("cpu_limit") or "1000m"),
+            "memory_limit": str(data.get("memory_limit") or "1Gi"),
+            "continued_from_task_id": str(data.get("continued_from_task_id") or ""),
+            "continued_from_session_id": str(data.get("continued_from_session_id") or ""),
+            "imported_local_task": bool(data.get("imported_local_task", False)),
+            "resume_latest": bool(data.get("resume_latest", False)),
+            "local_session_mode": str(data.get("local_session_mode") or ""),
+            "local_source_path": str(data.get("local_source_path") or ""),
+            "runtime": {"traffic_rx_bytes": 0, "traffic_tx_bytes": 0, "restart_count": 0, "last_cli_output": ""},
+        }
+        if isinstance(data.get("user"), dict):
+            metadata["user"] = data["user"]
+        if isinstance(data.get("git_account"), dict):
+            metadata["git_account"] = data["git_account"]
+        return self.store.create_task(title, prompt, namespace=self.settings.namespace, metadata=metadata)
+
+    def create_and_start(self, data: dict) -> Task:
+        task = self.create_task_record(data)
+        return self.start_task(task.id)
+
+    def start_task(self, task_id: str) -> Task:
+        task = self.store.get_task(task_id)
+        if task.status == TaskStatus.RUNNING.value:
+            return task
+        if task.status == TaskStatus.WAITING_RECOVERY.value:
+            runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+            restart_count = int(runtime.get("restart_count") or 0) + 1
+            self.store.patch_task(
+                task.id,
+                metadata=runtime_patch(
+                    restart_count=restart_count,
+                    waiting_recovery=False,
+                    recovery_restarting=True,
+                    restarted_at=time.time(),
+                ),
+            )
+            self.store.add_log_event(task.id, f"restarting after recoverable error, attempt {restart_count}", event_type="recovery")
+            task = self.store.get_task(task_id)
+        if task.status in {TaskStatus.SUCCEEDED.value, TaskStatus.FAILED.value, TaskStatus.CANCELED.value}:
+            self.store.add_log_event(task_id, "terminal task cannot be restarted; create a new task", level="warning", event_type="warning")
+            return task
+        runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+        if not runtime.get("input_logged"):
+            self.store.add_log_event(task.id, task.prompt, event_type="input", metadata={"stream": "stdin"})
+            self.store.patch_task(task.id, metadata=runtime_patch(input_logged=True))
+            task = self.store.get_task(task_id)
+        if self.settings.mode == "kubectl":
+            return self._start_kubectl(task)
+        if self.settings.mode == "local":
+            if self.settings.docker_mode_enabled:
+                return self._start_docker(task)
+            return self._start_local(task)
+        if self.settings.mode == "docker":
+            return self._start_docker(task)
+        if self.settings.mode == "local-mac":
+            return self._start_local_mac(task)
+        if self.settings.mode == "local-win":
+            return self._start_local_win(task)
+        return self._start_simulator(task)
+
+    def stop_task(self, task_id: str, *, reason: str = "operator") -> Task:
+        # stop docker container if running
+        try:
+            container_name = self.store.get_task(task_id).metadata.get("container_name") or ""
+            if container_name and self._docker_exec:
+                self._docker_exec.stop(task_id)
+        except Exception:
+            pass
+        task = self.store.get_task(task_id)
+        stop = self._stops.get(task_id)
+        if stop:
+            stop.set()
+        process = self._processes.get(task_id)
+        if process and process.poll() is None:
+            self._terminate_native_process(process)
+        if self.settings.mode == "local-mac":
+            try:
+                self._mac_worker.stop(task_id)
+            except MacWorkerError as exc:
+                self.store.add_log_event(task_id, str(exc), level="warning", event_type="warning")
+        if self.settings.mode == "kubectl" and task.pod_name:
+            try:
+                message = self._kubectl.delete_task(task.pod_name)
+                self.store.add_log_event(task_id, message or "pod delete requested", event_type="k8s")
+            except Exception as exc:
+                self.store.add_log_event(task_id, str(exc), level="error", event_type="error")
+        if task.status not in {TaskStatus.SUCCEEDED.value, TaskStatus.FAILED.value, TaskStatus.CANCELED.value}:
+            self.store.patch_task(task_id, metadata=runtime_patch(cancel_reason=reason))
+            return self.store.transition_task(task_id, TaskStatus.CANCELED.value, message=f"task stopped: {reason}")
+        return task
+
+    def manifest_for(self, task_id: str) -> str:
+        return manifest_json(self.store.get_task(task_id), self.settings)
+
+    def start_existing_watchers(self) -> None:
+        if self.settings.mode == "local-win":
+            for item in self.store.list_tasks(status=TaskStatus.RUNNING.value):
+                task = self.store.get_task(item["id"])
+                if task.metadata.get("auto_restart", True):
+                    self._mark_waiting_recovery(task.id, "local-win control plane restarted; reopening CLI", error_code="control_plane_restarted")
+            return
+        if self.settings.mode == "local-mac":
+            for item in self.store.list_tasks(status=TaskStatus.RUNNING.value):
+                self._new_stop(item["id"])
+                self._thread(self._watch_local_mac, item["id"])
+            return
+        if self.settings.mode != "kubectl":
+            return
+        for item in self.store.list_tasks(status=TaskStatus.RUNNING.value):
+            task = self.store.get_task(item["id"])
+            if task.pod_name:
+                self._thread(self._watch_kubectl, task.id)
+
+    def _new_stop(self, task_id: str) -> threading.Event:
+        with self._lock:
+            stop = threading.Event()
+            self._stops[task_id] = stop
+            return stop
+
+    def _thread(self, target, task_id: str) -> None:
+        thread = threading.Thread(target=target, args=(task_id,), daemon=True)
+        thread.start()
+
+    def _transition_running(self, task: Task, session_id: str, pod_name: str, node_name: str) -> Task:
+        started_at = time.time()
+        self.store.patch_task(
+            task.id,
+            session_id=session_id,
+            namespace=self.settings.namespace,
+            pod_name=pod_name,
+            node_name=node_name,
+            metadata=runtime_patch(started_at=started_at, last_heartbeat=started_at, last_progress_at=started_at, waiting_recovery=False, recovery_restarting=False),
+        )
+        return self.store.transition_task(task.id, TaskStatus.RUNNING.value, message="runner started")
+
+    def _session_health_loop(self) -> None:
+        interval = max(1.0, self.settings.session_health_interval_seconds)
+        while not self._session_health_stop.wait(interval):
+            try:
+                self._session_health_tick()
+            except Exception:
+                pass
+
+    def _session_health_tick(self, *, now: float | None = None) -> list[str]:
+        if self.settings.mode == "simulator":
+            return []
+        current = time.time() if now is None else now
+        recovered: list[str] = []
+        for item in self.store.list_tasks(status=TaskStatus.RUNNING.value, limit=500):
+            task = self.store.get_task(item["id"])
+            if not bool(task.metadata.get("auto_restart", True)):
+                continue
+            runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+            anomaly = self._session_policy.stalled(runtime, now=current)
+            if not anomaly:
+                continue
+            with self._lock:
+                latest = self.store.get_task(task.id)
+                if latest.status != TaskStatus.RUNNING.value:
+                    continue
+                stop = self._stops.get(task.id)
+                if stop:
+                    stop.set()
+                self._mark_waiting_recovery(task.id, anomaly.reason, error_code=anomaly.code)
+                self._terminate_task_runtime(latest)
+                recovered.append(task.id)
+        return recovered
+
+    def _terminate_native_process(self, process: subprocess.Popen[str]) -> None:
+        if process.poll() is not None:
+            return
+        if platform.system().lower() == "windows":
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            return
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            process.send_signal(signal.SIGTERM)
+
+    def _terminate_task_runtime(self, task: Task) -> None:
+        if self.settings.mode == "local-mac":
+            try:
+                self._mac_worker.stop(task.id)
+            except MacWorkerError:
+                pass
+            return
+        if self.settings.mode in {"docker", "local"} and task.metadata.get("container_name"):
+            try:
+                self._docker_exec.stop(task.id)
+            except Exception:
+                pass
+            return
+        if self.settings.mode == "kubectl" and task.pod_name:
+            try:
+                self._kubectl.delete_task(task.pod_name)
+            except Exception:
+                pass
+            return
+        process = self._processes.get(task.id)
+        if process:
+            self._terminate_native_process(process)
+
+    def _mark_waiting_recovery(
+        self,
+        task_id: str,
+        message: str,
+        *,
+        http_status: int | None = None,
+        retry_after_seconds: int | None = None,
+        error_code: str | None = None,
+    ) -> Task:
+        task = self.store.get_task(task_id)
+        runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+        restart_count = int(runtime.get("restart_count") or 0)
+        recover_delay = task.metadata.get("recover_delay_seconds")
+        delay = retry_after_seconds if retry_after_seconds is not None else int(60 if recover_delay in (None, "") else recover_delay)
+        next_retry_at = time.time() + max(0, int(delay))
+        self.store.add_log_event(
+            task_id,
+            message,
+            level="error",
+            event_type="recovery",
+            http_status=http_status,
+            error_code=error_code or (str(http_status) if http_status else "recoverable_error"),
+            retry_after_seconds=retry_after_seconds,
+            transient=True,
+        )
+        recovery_runtime = runtime_patch(
+            waiting_recovery=True,
+            recovery_restarting=False,
+            retry_reason=message,
+            next_retry_at=next_retry_at,
+            last_recoverable_at=time.time(),
+            last_recoverable_http_status=http_status,
+            last_recoverable_error_code=error_code or (str(http_status) if http_status else "recoverable_error"),
+        )
+        if error_code == "pod_missing":
+            recovery_runtime["runtime"]["pod_phase"] = "Missing"
+        self.store.patch_task(
+            task_id,
+            metadata=recovery_runtime,
+            last_http_status=http_status,
+            last_error_code=error_code or (str(http_status) if http_status else "recoverable_error"),
+            last_error_message=message,
+            retry_after_seconds=retry_after_seconds,
+        )
+        if self.settings.max_restart_attempts > 0 and restart_count >= self.settings.max_restart_attempts:
+            self.store.patch_task(task_id, metadata=runtime_patch(waiting_recovery=False, recovery_exhausted=True, finished_at=time.time()))
+            return self.store.transition_task(task_id, TaskStatus.FAILED.value, message="recoverable error retry limit reached")
+        if task.status != TaskStatus.WAITING_RECOVERY.value:
+            return self.store.transition_task(task_id, TaskStatus.WAITING_RECOVERY.value, message=message)
+        return self.store.get_task(task_id)
+
+    def _mark_goal_continuation(self, task_id: str, message: str, *, exit_code: int | None = None) -> Task:
+        task = self.store.get_task(task_id)
+        runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+        continuation_count = int(runtime.get("continuation_count") or 0) + 1
+        self.store.add_log_event(task_id, message, event_type="recovery", session_id=task.session_id)
+        self.store.patch_task(
+            task_id,
+            metadata=runtime_patch(
+                exit_code=exit_code,
+                completion_detected=False,
+                waiting_recovery=True,
+                recovery_restarting=False,
+                retry_reason=message,
+                next_retry_at=time.time() + 1,
+                last_goal_turn_completed_at=time.time(),
+                continuation_count=continuation_count,
+            ),
+        )
+        if task.status != TaskStatus.WAITING_RECOVERY.value:
+            return self.store.transition_task(task_id, TaskStatus.WAITING_RECOVERY.value, message=message)
+        return self.store.get_task(task_id)
+
+    def _mark_goal_resume_required(self, task_id: str, message: str) -> Task:
+        task = self.store.get_task(task_id)
+        self.store.add_log_event(
+            task_id,
+            "goal paused or blocked; scheduling /goal resume",
+            level="warning",
+            event_type="recovery",
+            error_code="goal_resume_required",
+            session_id=task.session_id,
+        )
+        self.store.patch_task(
+            task_id,
+            metadata={
+                "resume_command": "/goal resume",
+                "auto_continue_goal": True,
+                **runtime_patch(
+                    waiting_recovery=True,
+                    recovery_restarting=False,
+                    retry_reason=message,
+                    next_retry_at=time.time(),
+                    goal_resume_required_at=time.time(),
+                ),
+            },
+            last_error_code="goal_resume_required",
+            last_error_message=message,
+        )
+        if task.status != TaskStatus.WAITING_RECOVERY.value:
+            return self.store.transition_task(task_id, TaskStatus.WAITING_RECOVERY.value, message="goal paused or blocked; resume queued")
+        return self.store.get_task(task_id)
+
+    def _mark_stale_goal(self, task_id: str, message: str) -> Task:
+        self.store.patch_task(
+            task_id,
+            metadata=runtime_patch(
+                cancel_reason="stale_goal",
+                stale_goal_at=time.time(),
+                waiting_recovery=False,
+                recovery_restarting=False,
+                finished_at=time.time(),
+            ),
+            last_error_code="stale_goal",
+            last_error_message=message,
+        )
+        return self.store.transition_task(task_id, TaskStatus.CANCELED.value, message="stale goal; create fresh task")
+
+    def recover_waiting_tasks(self, *, max_attempts: int | None = None, batch_limit: int | None = None, ignore_delay: bool = False) -> list[Task]:
+        now = time.time()
+        recovered: list[Task] = []
+        limit = max_attempts or self.settings.max_restart_attempts
+        for item in self.store.list_tasks(status=TaskStatus.WAITING_RECOVERY.value, limit=500):
+            if batch_limit is not None and len(recovered) >= max(0, batch_limit):
+                break
+            task = self.store.get_task(item["id"])
+            runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+            if not bool(task.metadata.get("auto_restart", True)):
+                continue
+            if limit > 0 and int(runtime.get("restart_count") or 0) >= limit:
+                self.store.patch_task(task.id, metadata=runtime_patch(waiting_recovery=False, recovery_exhausted=True, finished_at=now))
+                recovered.append(self.store.transition_task(task.id, TaskStatus.FAILED.value, message="recoverable error retry limit reached"))
+                continue
+            if not ignore_delay and float(runtime.get("next_retry_at") or 0) > now:
+                continue
+            recovered.append(self.start_task(task.id))
+        return recovered
+
+    def _start_simulator(self, task: Task) -> Task:
+        session_id = f"sim-{uuid4().hex[:12]}"
+        pod_name = f"sim-pod-{task.id[:8]}"
+        self._new_stop(task.id)
+        started = self._transition_running(task, session_id, pod_name, "simulator-node")
+        self.store.add_log_event(task.id, f"simulator started: {task.metadata.get('command')}", event_type="started", session_id=session_id)
+        self._thread(self._run_simulator, task.id)
+        return started
+
+    def _run_simulator(self, task_id: str) -> None:
+        stop = self._stops[task_id]
+        try:
+            task = self.store.get_task(task_id)
+        except TaskNotFound:
+            return
+        prompt = task.prompt.lower()
+        forced_status = 429 if "429" in prompt else 503 if "503" in prompt else None
+        for index, line in enumerate(["codex cli boot", f"session_id={task.session_id}", "network probe ok", "stream opened", "task running"], start=1):
+            if stop.wait(0.25):
+                return
+            try:
+                self.store.add_log_event(task_id, line, session_id=task.session_id)
+                self.store.patch_task(task_id, metadata=runtime_patch(traffic_rx_bytes=index * 2048, traffic_tx_bytes=index * 1024, last_heartbeat=time.time(), last_cli_output=line, last_cli_output_at=time.time()))
+            except TaskNotFound:
+                return
+        try:
+            if forced_status:
+                message = f"codex returned http {forced_status}"
+                self.store.patch_task(task_id, metadata=runtime_patch(exit_code=1))
+                if task.metadata.get("auto_restart", True):
+                    self._mark_waiting_recovery(task_id, message, http_status=forced_status, retry_after_seconds=detect_retry_after(message), error_code=str(forced_status))
+                else:
+                    self.store.add_log_event(task_id, message, level="error", event_type="error", http_status=forced_status, session_id=task.session_id)
+                    self.store.patch_task(task_id, metadata=runtime_patch(exit_code=1, finished_at=time.time()), last_http_status=forced_status, last_error_code=str(forced_status), last_error_message=message)
+                    self.store.transition_task(task_id, TaskStatus.FAILED.value, message=message)
+                return
+            if "fail" in prompt or "error" in prompt:
+                message = "codex cli exited with code 1"
+                self.store.add_log_event(task_id, message, level="error", event_type="error", session_id=task.session_id)
+                self.store.patch_task(task_id, metadata=runtime_patch(exit_code=1, finished_at=time.time()), last_error_code="exit_1", last_error_message=message)
+                self.store.transition_task(task_id, TaskStatus.FAILED.value, message=message)
+                return
+            if is_continuous_goal_task(self.store.get_task(task_id)):
+                self._mark_goal_continuation(task_id, "simulated goal turn completed; scheduling /goal resume", exit_code=0)
+                return
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=0, finished_at=time.time(), last_heartbeat=time.time()))
+            self.store.transition_task(task_id, TaskStatus.SUCCEEDED.value, message="simulated task completed")
+        except TaskNotFound:
+            return
+
+    def _start_local(self, task: Task) -> Task:
+        session_id = f"local-{uuid4().hex[:12]}"
+        env = os.environ.copy()
+        env.update(self._local_task_env(task))
+        env["CODEX_PROMPT"] = task.prompt
+        workspace = task.metadata.get("workspace") if isinstance(task.metadata.get("workspace"), dict) else {}
+        cwd = str(workspace.get("project_dir") or "") if workspace else None
+        if cwd and os.path.isdir(cwd):
+            env["CODEX_WORKDIR"] = cwd
+        runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+        restarting = int(runtime.get("restart_count") or 0) > 0
+        command = str(task.metadata.get("command") or self.settings.default_command)
+        stdin_text = task.prompt
+        if restarting:
+            command = recovery_command(command)
+            stdin_text = str(task.metadata.get("resume_command") or default_resume_command(task.prompt))
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            cwd=cwd if cwd and os.path.isdir(cwd) else None,
+            start_new_session=platform.system().lower() != "windows",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if platform.system().lower() == "windows" else 0,
+        )
+        self._processes[task.id] = process
+        self._new_stop(task.id)
+        started = self._transition_running(task, session_id, f"local-{task.id[:8]}", "localhost")
+        self.store.add_log_event(task.id, f"local cli started pid={process.pid}: {command}", event_type="started", session_id=session_id)
+        threading.Thread(target=self._write_process_stdin, args=(process, stdin_text), daemon=True).start()
+        self._thread(self._watch_local, task.id)
+        return started
+
+    def _start_local_win(self, task: Task) -> Task:
+        session_id = f"win-{uuid4().hex[:12]}"
+        env = os.environ.copy()
+        env.update(self._local_task_env(task))
+        env["CODEX_PROMPT"] = task.prompt
+        workspace = task.metadata.get("workspace") if isinstance(task.metadata.get("workspace"), dict) else {}
+        cwd = str(workspace.get("project_dir") or "") if workspace else None
+        runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+        restarting = int(runtime.get("restart_count") or 0) > 0
+        command = str(task.metadata.get("command") or self.settings.default_command)
+        stdin_text = task.prompt
+        if restarting:
+            resumed_command = recovery_command(command)
+            command = windows_command_line(resumed_command) if resumed_command != command else command
+            stdin_text = str(task.metadata.get("resume_command") or default_resume_command(task.prompt))
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            cwd=cwd if cwd and os.path.isdir(cwd) else None,
+            start_new_session=platform.system().lower() != "windows",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if platform.system().lower() == "windows" else 0,
+        )
+        self._processes[task.id] = process
+        self._new_stop(task.id)
+        started = self._transition_running(task, session_id, f"win-{task.id[:8]}", os.environ.get("COMPUTERNAME", "windows-local"))
+        self.store.patch_task(task.id, metadata={"runtime": {"backend": "local-win", "worker_pid": process.pid, "resume_mode": restarting}})
+        self.store.add_log_event(task.id, f"local-win cli started pid={process.pid}: {command}", event_type="started", session_id=session_id)
+        threading.Thread(target=self._write_process_stdin, args=(process, stdin_text), daemon=True).start()
+        self._thread(self._watch_local_win, task.id)
+        return started
+
+    @staticmethod
+    def _write_process_stdin(process: subprocess.Popen[str], value: str) -> None:
+        if not process.stdin:
+            return
+        try:
+            process.stdin.write(value)
+            if value and not value.endswith("\n"):
+                process.stdin.write("\n")
+            process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+    def _watch_local_win(self, task_id: str) -> None:
+        process = self._processes[task_id]
+        output: queue.Queue[str | None] = queue.Queue()
+
+        def read_output() -> None:
+            if process.stdout:
+                for line in process.stdout:
+                    output.put(line.rstrip())
+            output.put(None)
+
+        threading.Thread(target=read_output, daemon=True).start()
+        last_error = ""
+        http_status = None
+        recoverable_reason = None
+        stale_goal = False
+        completion_detected = False
+        stream_ended = False
+        stop = self._stops[task_id]
+        while not stream_ended:
+            if stop.is_set():
+                return
+            try:
+                text = output.get(timeout=max(0.05, min(1.0, self.settings.session_health_interval_seconds)))
+            except queue.Empty:
+                if process.poll() is not None:
+                    stream_ended = True
+                continue
+            if text is None:
+                stream_ended = True
+                continue
+            task = self.store.get_task(task_id)
+            self.store.add_log_event(task_id, text, session_id=task.session_id)
+            anomaly = detect_text_anomaly(text)
+            stale_goal = stale_goal or detect_stale_goal(text)
+            completion_detected = completion_detected or detect_completion_signal(text)
+            goal_resume_required = detect_goal_resume_required(text) and not completion_detected
+            detected_session = detect_session_id(text)
+            patch = runtime_patch(last_heartbeat=time.time(), last_progress_at=time.time(), last_cli_output=text, last_cli_output_at=time.time())
+            kwargs = {"metadata": patch}
+            if detected_session:
+                kwargs["session_id"] = detected_session
+            self.store.patch_task(task_id, **kwargs)
+            if goal_resume_required and task.metadata.get("auto_restart", True):
+                stop.set()
+                self._mark_goal_resume_required(task_id, text)
+                self._terminate_native_process(process)
+                return
+            if stale_goal and not completion_detected and is_continuous_goal_task(task):
+                stop.set()
+                self._mark_stale_goal(task_id, text or "stale goal; create fresh task")
+                self._terminate_native_process(process)
+                return
+            if anomaly:
+                http_status = anomaly.http_status or http_status
+                recoverable_reason = anomaly.code
+                last_error = text
+                self.store.add_log_event(task_id, text, level="error", event_type="error", http_status=anomaly.http_status, error_code=anomaly.code, retry_after_seconds=anomaly.retry_after_seconds, session_id=task.session_id)
+                if task.metadata.get("auto_restart", True):
+                    stop.set()
+                    self._mark_waiting_recovery(task_id, anomaly.reason, http_status=anomaly.http_status, retry_after_seconds=anomaly.retry_after_seconds, error_code=anomaly.code)
+                    self._terminate_native_process(process)
+                    return
+
+        exit_code = process.wait()
+        task = self.store.get_task(task_id)
+        if task.status in {TaskStatus.WAITING_RECOVERY.value, TaskStatus.CANCELED.value}:
+            return
+        if task.metadata.get("auto_restart", True) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
+            self._mark_stale_goal(task_id, last_error or "stale goal; creating fresh task")
+            return
+        if exit_code != 0 and task.metadata.get("auto_restart", True):
+            reason = recoverable_reason or f"native_exit_{exit_code}"
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
+            self._mark_waiting_recovery(task_id, last_error or f"local-win cli exited with code {exit_code}", http_status=http_status, error_code=reason)
+            return
+        if exit_code == 0 and is_continuous_goal_task(task) and not completion_detected:
+            self._mark_goal_continuation(task_id, "local-win goal turn completed; scheduling resume", exit_code=0)
+            return
+        final = TaskStatus.SUCCEEDED.value if exit_code == 0 else TaskStatus.FAILED.value
+        self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=recoverable_reason, last_error_message=last_error or None)
+        self.store.transition_task(task_id, final, message=f"local-win cli exited with code {exit_code}")
+
+    def _local_task_env(self, task: Task) -> dict[str, str]:
+        env = dict(self.settings.extra_env)
+        network = task.metadata.get("network") or {}
+        custom_env = network.get("env") if isinstance(network, dict) else {}
+        if isinstance(custom_env, dict):
+            env.update({str(k): str(v) for k, v in custom_env.items()})
+        if isinstance(network, dict) and network.get("proxy"):
+            env["HTTP_PROXY"] = str(network["proxy"])
+            env["HTTPS_PROXY"] = str(network["proxy"])
+        git_account = task.metadata.get("git_account") if isinstance(task.metadata.get("git_account"), dict) else {}
+        if git_account:
+            env["CODEX_GIT_ACCOUNT_ID"] = str(git_account.get("id") or "")
+            env["CODEX_GIT_PROVIDER"] = str(git_account.get("provider") or "")
+            env["CODEX_GIT_REPO_SCOPE"] = str(git_account.get("repo_scope") or "")
+            secret_ref = str(git_account.get("secret_ref") or "").strip()
+            env_name = secret_ref[4:] if secret_ref.startswith("env:") else secret_ref if ":" not in secret_ref and "/" not in secret_ref else ""
+            token_value = os.environ.get(env_name, "") if env_name else ""
+            provider = str(git_account.get("provider") or "github").lower()
+            if token_value and provider == "github":
+                env["GITHUB_TOKEN"] = token_value
+                env["GH_TOKEN"] = token_value
+            elif token_value and provider == "gitlab":
+                env["GITLAB_TOKEN"] = token_value
+            elif token_value:
+                env["GIT_TOKEN"] = token_value
+        return env
+
+    def mac_worker_status(self) -> dict:
+        try:
+            status = self._mac_worker.health()
+            status["socket"] = str(self.settings.mac_worker_socket)
+            capabilities = {str(item) for item in status.get("capabilities") or []}
+            try:
+                api_version = int(status.get("api_version") or 0)
+            except (TypeError, ValueError):
+                api_version = 0
+            status["supports_dynamic_roots"] = "dynamic_roots" in capabilities or api_version >= 2
+            return status
+        except MacWorkerError as exc:
+            return {"ok": False, "socket": str(self.settings.mac_worker_socket), "error": str(exc)}
+
+    def _start_local_mac(self, task: Task) -> Task:
+        workspace = task.metadata.get("workspace") if isinstance(task.metadata.get("workspace"), dict) else {}
+        project_dir = str(workspace.get("project_dir") or "")
+        runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+        restarting = int(runtime.get("restart_count") or 0) > 0
+        command = str(task.metadata.get("command") or self.settings.default_command)
+        payload = {
+            "id": task.id,
+            "title": task.title,
+            "prompt": task.prompt,
+            "command": recovery_command(command) if restarting else command,
+            "stdin": str(task.metadata.get("resume_command") or default_resume_command(task.prompt)) if restarting else task.prompt,
+            "workspace": project_dir,
+            "env": self._local_task_env(task),
+        }
+        try:
+            worker_task = self._mac_worker.start(payload)
+        except MacWorkerError as exc:
+            message = str(exc)
+            self.store.add_log_event(task.id, message, level="error", event_type="error")
+            self.store.patch_task(task.id, metadata=runtime_patch(finished_at=time.time()), last_error_code="mac_worker_start_failed", last_error_message=message)
+            return self.store.transition_task(task.id, TaskStatus.FAILED.value, message=message)
+        session_id = str(worker_task.get("session_id") or f"mac-{uuid4().hex[:12]}")
+        worker_user = str(self.mac_worker_status().get("worker_user") or "mac-worker")
+        self._new_stop(task.id)
+        started = self._transition_running(task, session_id, f"mac-{task.id[:8]}", worker_user)
+        self.store.patch_task(task.id, metadata={"runtime": {"backend": "local-mac", "worker_pid": worker_task.get("pid")}})
+        self.store.add_log_event(task.id, f"local-mac worker accepted task via {self.settings.mac_worker_socket}", event_type="started", session_id=session_id)
+        self._thread(self._watch_local_mac, task.id)
+        return started
+
+    def _watch_local_mac(self, task_id: str) -> None:
+        cursor = 0
+        last_error = ""
+        http_status = None
+        recoverable_reason = None
+        stale_goal = False
+        goal_resume_required = False
+        completion_detected = False
+        worker_state = "running"
+        exit_code = None
+        while not self._stops.get(task_id, threading.Event()).is_set():
+            try:
+                snapshot = self._mac_worker.inspect(task_id, after=cursor)
+            except MacWorkerError as exc:
+                task = self.store.get_task(task_id)
+                if task.status in {TaskStatus.CANCELED.value, TaskStatus.SUCCEEDED.value, TaskStatus.FAILED.value}:
+                    return
+                self._mark_waiting_recovery(task_id, str(exc), error_code="mac_worker_unavailable")
+                return
+            for item in snapshot.get("logs") or []:
+                text = str(item.get("message") or "")
+                cursor = max(cursor, int(item.get("seq") or 0))
+                task = self.store.get_task(task_id)
+                self.store.add_log_event(task_id, text, session_id=task.session_id)
+                status = detect_http_status(text)
+                recoverable = detect_recoverable_error(text)
+                stale_goal = stale_goal or detect_stale_goal(text)
+                completion_detected = completion_detected or detect_completion_signal(text)
+                goal_resume_required = goal_resume_required or (detect_goal_resume_required(text) and not completion_detected)
+                detected_session = detect_session_id(text)
+                patch = runtime_patch(last_heartbeat=time.time(), last_progress_at=time.time(), last_cli_output=text, last_cli_output_at=time.time(), worker_pid=snapshot.get("pid"))
+                kwargs = {"metadata": patch}
+                if detected_session:
+                    kwargs["session_id"] = detected_session
+                self.store.patch_task(task_id, **kwargs)
+                if status:
+                    http_status = status
+                    last_error = text
+                    self.store.add_log_event(task_id, text, level="error", event_type="error", http_status=status, retry_after_seconds=detect_retry_after(text), session_id=task.session_id)
+                if recoverable:
+                    http_status = recoverable[0] or http_status
+                    recoverable_reason = recoverable[1]
+                    last_error = text
+            task = self.store.get_task(task_id)
+            if goal_resume_required and task.metadata.get("auto_restart", True):
+                self._stops[task_id].set()
+                self._mark_goal_resume_required(task_id, last_error or "goal paused or blocked")
+                try:
+                    self._mac_worker.stop(task_id)
+                except MacWorkerError:
+                    pass
+                return
+            if stale_goal and not completion_detected and task.metadata.get("auto_restart", True) and is_continuous_goal_task(task):
+                self._stops[task_id].set()
+                self._mark_stale_goal(task_id, last_error or "stale goal; creating fresh task")
+                try:
+                    self._mac_worker.stop(task_id)
+                except MacWorkerError:
+                    pass
+                return
+            if recoverable_reason and task.metadata.get("auto_restart", True):
+                self._stops[task_id].set()
+                self._mark_waiting_recovery(task_id, last_error or f"local-mac recoverable error: {recoverable_reason}", http_status=http_status, retry_after_seconds=detect_retry_after(last_error), error_code=str(http_status or recoverable_reason))
+                try:
+                    self._mac_worker.stop(task_id)
+                except MacWorkerError:
+                    pass
+                return
+            worker_state = str(snapshot.get("state") or "running")
+            exit_code = snapshot.get("exit_code")
+            if worker_state != "running":
+                break
+            time.sleep(max(0.05, self.settings.mac_worker_poll_interval))
+
+        task = self.store.get_task(task_id)
+        if task.status in {TaskStatus.WAITING_RECOVERY.value, TaskStatus.CANCELED.value, TaskStatus.SUCCEEDED.value, TaskStatus.FAILED.value}:
+            return
+        numeric_exit = int(exit_code) if isinstance(exit_code, int) else 1
+        if task.metadata.get("auto_restart", True) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=numeric_exit))
+            self._mark_stale_goal(task_id, last_error or "stale goal; creating fresh task")
+            return
+        if task.metadata.get("auto_restart", True) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable_reason):
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=numeric_exit))
+            self._mark_waiting_recovery(task_id, last_error or f"local-mac recoverable error: {recoverable_reason}", http_status=http_status, retry_after_seconds=detect_retry_after(last_error), error_code=str(http_status or recoverable_reason))
+            return
+        if numeric_exit == 0 and is_continuous_goal_task(task) and not completion_detected:
+            self._mark_goal_continuation(task_id, "local-mac goal turn completed; scheduling /goal resume", exit_code=0)
+            return
+        final = TaskStatus.SUCCEEDED.value if numeric_exit == 0 else TaskStatus.FAILED.value
+        self.store.patch_task(task_id, metadata=runtime_patch(exit_code=numeric_exit, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=str(http_status) if http_status else None, last_error_message=last_error or None)
+        self.store.transition_task(task_id, final, message=f"local-mac worker exited with code {numeric_exit}")
+
+    def _watch_local(self, task_id: str) -> None:
+        process = self._processes[task_id]
+        task = self.store.get_task(task_id)
+        last_error = ""
+        http_status = None
+        recoverable_reason = None
+        stale_goal = False
+        completion_detected = False
+        if process.stdout:
+            for line in process.stdout:
+                text = line.rstrip()
+                self.store.add_log_event(task_id, text, session_id=task.session_id)
+                status = detect_http_status(text)
+                recoverable = detect_recoverable_error(text)
+                stale_goal = stale_goal or detect_stale_goal(text)
+                completion_detected = completion_detected or detect_completion_signal(text)
+                goal_resume_required = detect_goal_resume_required(text) and not completion_detected
+                session_id = detect_session_id(text)
+                patch = runtime_patch(last_heartbeat=time.time(), last_progress_at=time.time())
+                if status:
+                    http_status = status
+                    last_error = text
+                    self.store.add_log_event(task_id, text, level="error", event_type="error", http_status=status, retry_after_seconds=detect_retry_after(text), session_id=task.session_id)
+                if recoverable:
+                    http_status = recoverable[0] or http_status
+                    recoverable_reason = recoverable[1]
+                    last_error = text
+                kwargs = {"metadata": patch}
+                patch["runtime"]["last_cli_output"] = text
+                patch["runtime"]["last_cli_output_at"] = time.time()
+                if session_id:
+                    kwargs["session_id"] = session_id
+                self.store.patch_task(task_id, **kwargs)
+                if goal_resume_required and task.metadata.get("auto_restart", True):
+                    self._mark_goal_resume_required(task_id, text)
+                    self._terminate_native_process(process)
+                    return
+                if stale_goal and not completion_detected and task.metadata.get("auto_restart", True) and is_continuous_goal_task(task):
+                    self._mark_stale_goal(task_id, last_error or text)
+                    self._terminate_native_process(process)
+                    return
+                if recoverable and task.metadata.get("auto_restart", True):
+                    self._mark_waiting_recovery(task_id, last_error or f"local cli recoverable error: {recoverable_reason}", http_status=http_status, retry_after_seconds=detect_retry_after(last_error), error_code=str(http_status or recoverable_reason))
+                    self._terminate_native_process(process)
+                    return
+        exit_code = process.wait()
+        task = self.store.get_task(task_id)
+        if task.status in {TaskStatus.WAITING_RECOVERY.value, TaskStatus.CANCELED.value}:
+            return
+        if task.metadata.get("auto_restart", True) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
+            self._mark_stale_goal(task_id, last_error or "stale goal; creating fresh task")
+            return
+        if task.metadata.get("auto_restart", True) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable_reason):
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
+            self._mark_waiting_recovery(task_id, last_error or f"local cli recoverable error: {recoverable_reason}", http_status=http_status, retry_after_seconds=detect_retry_after(last_error), error_code=str(http_status or recoverable_reason))
+            return
+        if exit_code == 0 and is_continuous_goal_task(task) and not completion_detected:
+            self._mark_goal_continuation(task_id, "local goal turn completed; scheduling /goal resume", exit_code=exit_code)
+            return
+        final = TaskStatus.SUCCEEDED.value if exit_code == 0 and http_status not in RECOVERABLE_HTTP_STATUSES else TaskStatus.FAILED.value
+        self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=str(http_status) if http_status else None, last_error_message=last_error or None)
+        self.store.transition_task(task_id, final, message=f"local cli exited with code {exit_code}")
+
+
+
+    def _start_docker(self, task: Task) -> Task:
+        """Start a Docker container for the task (local mode with container isolation)."""
+        session_id = f"docker-{task.id[:12]}"
+        self._new_stop(task.id)
+        resume_mode = False
+        runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+        if int(runtime.get("restart_count") or 0) > 0:
+            resume_mode = True
+        try:
+            container_name = self._docker_exec.start(task, resume_mode=resume_mode)
+        except Exception as exc:
+            message = str(exc)
+            self.store.add_log_event(task.id, message, level="error", event_type="error", session_id=session_id)
+            recoverable = detect_recoverable_error(message)
+            if task.metadata.get("auto_restart", True) and recoverable:
+                return self._mark_waiting_recovery(task.id, f"docker start error: {message}", error_code=str(recoverable[0] or recoverable[1]))
+            self.store.patch_task(task.id, metadata=runtime_patch(finished_at=time.time()), last_error_code="docker_start_failed", last_error_message=message)
+            return self.store.transition_task(task.id, TaskStatus.FAILED.value, message=message)
+        self.store.patch_task(task.id, session_id=session_id, metadata={"container_name": container_name})
+        self._throughput_sched.started_total += 1
+        started = self._transition_running(task, session_id, container_name, "localhost")
+        self.store.add_log_event(task.id, f"docker container started: {container_name}", event_type="started", session_id=session_id)
+        self._thread(self._watch_docker, task.id)
+        return started
+
+    def _watch_docker(self, task_id: str) -> None:
+        """Watch a Docker container: poll status, collect logs, detect errors, track tokens."""
+        stop = self._stops.get(task_id)
+        if stop is None:
+            return
+        previous_log_lines: list[str] = []
+        while not stop.wait(self.settings.poll_interval_seconds):
+            try:
+                task = self.store.get_task(task_id)
+            except TaskNotFound:
+                return
+            container_name = task.metadata.get("container_name") or ""
+            if not container_name:
+                return
+            # inspect container status
+            try:
+                info = self._docker_exec.inspect(container_name)
+            except Exception as exc:
+                self.store.add_log_event(task_id, f"docker inspect failed: {exc}", level="warning", event_type="error")
+                info = {"status": "error"}
+            # check if container exited
+            status = str(info.get("status") or "unknown")
+            exit_code = info.get("exit_code")
+            if status in {"exited", "dead"} or info.get("missing"):
+                self._handle_docker_exit(task_id, exit_code, container_name)
+                return
+            # collect logs
+            try:
+                logs = self._docker_exec.logs(container_name, tail=100)
+            except Exception:
+                logs = ""
+            log_lines = logs.splitlines()
+            new_lines = incremental_log_lines(previous_log_lines, log_lines)
+            previous_log_lines = log_lines
+            if new_lines:
+                http_status = None
+                anomaly_found: SessionAnomaly | None = None
+                goal_resume_line = ""
+                for line in new_lines:
+                    text = line.rstrip()
+                    self.store.add_log_event(task_id, text, session_id=task.session_id)
+                    detected = detect_http_status(text)
+                    if detected:
+                        http_status = detected
+                    anomaly = detect_text_anomaly(text)
+                    if detect_goal_resume_required(text) and not detect_completion_signal(text):
+                        goal_resume_line = text
+                    if anomaly:
+                        anomaly_found = anomaly
+                        self.store.add_log_event(task_id, text, level="error", event_type="error", http_status=anomaly.http_status, error_code=anomaly.code, retry_after_seconds=anomaly.retry_after_seconds, session_id=task.session_id)
+                self.store.patch_task(task_id, metadata=runtime_patch(last_progress_at=time.time(), last_cli_output=new_lines[-1], last_cli_output_at=time.time()))
+                if goal_resume_line and task.metadata.get("auto_restart", True):
+                    stop.set()
+                    self._mark_goal_resume_required(task_id, goal_resume_line)
+                    self._docker_exec.stop(task_id)
+                    return
+                if anomaly_found:
+                    self._throughput_sched.on_congestion(anomaly_found.code)
+                    self.store.patch_task(task_id, metadata=runtime_patch(exit_code=1))
+                    stop.set()
+                    self._mark_waiting_recovery(task_id, anomaly_found.reason, http_status=anomaly_found.http_status, retry_after_seconds=anomaly_found.retry_after_seconds, error_code=anomaly_found.code)
+                    self._docker_exec.stop(task_id)
+                    return
+            # track tokens for throughput
+            tokens = self._docker_exec.token_count(task_id) if hasattr(self._docker_exec, "token_count") else 0
+            runtime_patch_dict = runtime_patch(last_heartbeat=time.time(), container_status=status, tokens=tokens)
+            runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+            if tokens != int(runtime.get("tokens") or 0) or status != str(runtime.get("container_status") or ""):
+                runtime_patch_dict["runtime"]["last_progress_at"] = time.time()
+            self.store.patch_task(task_id, metadata=runtime_patch_dict)
+            # report to throughput scheduler
+            self._throughput_sched.record_sample([{"task_id": task_id, "tokens": tokens, "status": "running"}])
+            # on success (non-recoverable steady state), signal throughput
+            if tokens > 0:
+                self._throughput_sched.on_success()
+
+    def _handle_docker_exit(self, task_id: str, exit_code, container_name: str) -> None:
+        """Handle a Docker container that has exited."""
+        try:
+            task = self.store.get_task(task_id)
+        except TaskNotFound:
+            return
+        exit_code = int(exit_code) if exit_code is not None and str(exit_code).lstrip("-").isdigit() else 1
+        # collect final logs
+        try:
+            final_logs = self._docker_exec.logs(container_name, tail=50)
+        except Exception:
+            final_logs = ""
+        http_status = detect_http_status(final_logs)
+        recoverable = detect_recoverable_error(final_logs)
+        stale_goal = detect_stale_goal(final_logs)
+        completion_detected = detect_completion_signal(final_logs)
+        goal_resume_required = detect_goal_resume_required(final_logs) and not completion_detected
+        if task.metadata.get("auto_restart", True):
+            if goal_resume_required:
+                self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
+                self._mark_goal_resume_required(task_id, "docker goal paused or blocked")
+                return
+            if is_continuous_goal_task(task) and stale_goal and not completion_detected:
+                self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
+                self._mark_stale_goal(task_id, "docker stale goal; creating fresh task")
+                return
+            if http_status in RECOVERABLE_HTTP_STATUSES or recoverable:
+                self._throughput_sched.on_congestion(str(http_status or (recoverable[1] if recoverable else "exit")))
+                self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
+                self._mark_waiting_recovery(task_id, f"docker recoverable: {recoverable[1] if recoverable else http_status}", http_status=http_status, error_code=str(http_status or (recoverable[1] if recoverable else "docker_exit")))
+                return
+        if exit_code == 0 and is_continuous_goal_task(task) and not completion_detected:
+            self._mark_goal_continuation(task_id, "docker goal turn completed; scheduling resume", exit_code=exit_code)
+            return
+        final = TaskStatus.SUCCEEDED.value if exit_code == 0 and http_status not in RECOVERABLE_HTTP_STATUSES else TaskStatus.FAILED.value
+        self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=str(http_status) if http_status else None)
+        self.store.transition_task(task_id, final, message=f"docker exited code {exit_code}")
+
+    def _provision_node_if_requested(self, task: Task, trigger: str = "start") -> None:
+        node = task.metadata.get("node") or {}
+        if not isinstance(node, dict):
+            node = {}
+        node_runtime = task.metadata.get("node_runtime") or {}
+        if not isinstance(node_runtime, dict):
+            node_runtime = {}
+        triggers = set(node_runtime.get("triggers") or [])
+        if trigger in triggers:
+            return
+        mode = str(node.get("provision_mode") or self.settings.node_provision_mode or "disabled")
+        command = str(node.get("provision_command") or self.settings.node_provision_command or "")
+        if mode in {"", "disabled", "none"}:
+            if trigger == "unschedulable":
+                self.store.add_log_event(task.id, "pod is unschedulable but node provisioning is disabled", level="warning", event_type="node")
+                triggers.add(trigger)
+                self.store.patch_task(task.id, metadata={"node_runtime": {"mode": mode, "status": "disabled", "triggers": sorted(triggers)}})
+            return
+        triggers.add(trigger)
+        if mode == "autoscaler" and not command:
+            self.store.add_log_event(task.id, f"node provisioning delegated to cluster autoscaler ({trigger})", event_type="node")
+            self.store.patch_task(task.id, metadata={"node_runtime": {"mode": mode, "status": "delegated", "triggers": sorted(triggers), "last_trigger": trigger}})
+            return
+        if not command:
+            self.store.add_log_event(task.id, f"node provision mode {mode} has no command; continuing with scheduler", level="warning", event_type="node")
+            self.store.patch_task(task.id, metadata={"node_runtime": {"mode": mode, "status": "no_command", "triggers": sorted(triggers), "last_trigger": trigger}})
+            return
+        values = {
+            "task_id": task.id,
+            "namespace": self.settings.namespace,
+            "pod_name": task.pod_name or f"codex-{task.id[:8]}",
+            "title": task.title,
+            "cpu_limit": str(task.metadata.get("cpu_limit") or "1000m"),
+            "memory_limit": str(task.metadata.get("memory_limit") or "1Gi"),
+        }
+        rendered = command.format(**values)
+        self.store.add_log_event(task.id, f"node provision command started ({trigger}): {rendered}", event_type="node")
+        completed = subprocess.run(rendered, shell=True, text=True, capture_output=True, check=False)
+        output = (completed.stdout or completed.stderr or "").strip()
+        self.store.patch_task(task.id, metadata={"node_runtime": {"mode": mode, "status": "ok" if completed.returncode == 0 else "failed", "exit_code": completed.returncode, "output": output[-2000:], "triggers": sorted(triggers), "last_trigger": trigger}})
+        if completed.returncode != 0:
+            raise RuntimeError(output or f"node provision command failed with code {completed.returncode}")
+        self.store.add_log_event(task.id, output or "node provision command completed", event_type="node")
+
+    def _start_kubectl(self, task: Task) -> Task:
+        session_id = f"k8s-{task.id[:12]}"
+        self.store.patch_task(task.id, session_id=session_id)
+        task = self.store.get_task(task.id)
+        try:
+            self._provision_node_if_requested(task)
+            task = self.store.get_task(task.id)
+            runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+            if runtime.get("recovery_restarting") and task.pod_name:
+                try:
+                    self._kubectl.delete_task(task.pod_name)
+                except Exception as exc:
+                    self.store.add_log_event(task.id, str(exc), level="warning", event_type="k8s", session_id=session_id)
+            pod_name, message = self._kubectl.apply_task(task)
+        except Exception as exc:
+            message = str(exc)
+            self.store.add_log_event(task.id, message, level="error", event_type="error", session_id=session_id)
+            recoverable = detect_recoverable_error(message)
+            if task.metadata.get("auto_restart", True) and recoverable:
+                current = self.store.get_task(task.id)
+                if current.status in {TaskStatus.PENDING.value, TaskStatus.QUEUED.value}:
+                    self.store.transition_task(task.id, TaskStatus.RUNNING.value, message="kubernetes start attempted")
+                return self._mark_waiting_recovery(
+                    task.id,
+                    f"kubernetes start recoverable error: {message}",
+                    http_status=recoverable[0],
+                    retry_after_seconds=detect_retry_after(message),
+                    error_code=str(recoverable[0] or recoverable[1] or "k8s_start_recoverable"),
+                )
+            self.store.patch_task(task.id, metadata=runtime_patch(finished_at=time.time()), last_error_code="k8s_start_failed", last_error_message=message)
+            return self.store.transition_task(task.id, TaskStatus.FAILED.value, message=message)
+        self._new_stop(task.id)
+        self.store.update_k8s_binding(task.id, namespace=self.settings.namespace, pod_name=pod_name)
+        submitted_at = time.time()
+        self.store.patch_task(task.id, metadata=runtime_patch(started_at=submitted_at, last_heartbeat=submitted_at, last_progress_at=submitted_at))
+        started = self.store.transition_task(task.id, TaskStatus.RUNNING.value, message="kubernetes pod submitted")
+        self.store.add_log_event(task.id, message, event_type="k8s", session_id=session_id)
+        self._thread(self._watch_kubectl, task.id)
+        return started
+
+    def _watch_kubectl(self, task_id: str) -> None:
+        stop = self._stops.get(task_id) or self._new_stop(task_id)
+        while not stop.wait(self.settings.poll_interval_seconds):
+            task = self.store.get_task(task_id)
+            try:
+                pod = self._kubectl.inspect_task(task.pod_name or "")
+            except Exception as exc:
+                message = f"kubectl inspect failed: {exc}"
+                if task.metadata.get("auto_restart", True):
+                    self._mark_waiting_recovery(task_id, message, error_code="kubectl_inspect_failed")
+                else:
+                    self.store.add_log_event(task_id, message, level="error", event_type="error")
+                    self.store.patch_task(task_id, metadata=runtime_patch(finished_at=time.time()), last_error_code="kubectl_inspect_failed", last_error_message=message)
+                    self.store.transition_task(task_id, TaskStatus.FAILED.value, message=message)
+                return
+            if pod.get("missing"):
+                message = str(pod.get("error") or "pod missing")
+                if task.metadata.get("auto_restart", True):
+                    self._mark_waiting_recovery(task_id, message, error_code="pod_missing")
+                else:
+                    self.store.add_log_event(task_id, message, level="error", event_type="error")
+                    self.store.patch_task(task_id, metadata=runtime_patch(finished_at=time.time()), last_error_code="pod_missing", last_error_message=message)
+                    self.store.transition_task(task_id, TaskStatus.FAILED.value, message=message)
+                return
+            status = pod.get("status", {}) if isinstance(pod, dict) else {}
+            phase = str(status.get("phase") or "Unknown")
+            unschedulable_message = pod_unschedulable(pod)
+            if phase == "Pending" and unschedulable_message:
+                task_after = self.store.get_task(task_id)
+                node_runtime = task_after.metadata.get("node_runtime") or {}
+                triggers = set(node_runtime.get("triggers") or []) if isinstance(node_runtime, dict) else set()
+                if "unschedulable" not in triggers:
+                    self.store.add_log_event(task_id, unschedulable_message, level="warning", event_type="node")
+                try:
+                    self._provision_node_if_requested(task_after, trigger="unschedulable")
+                except Exception as exc:
+                    message = str(exc)
+                    self.store.add_log_event(task_id, message, level="error", event_type="error")
+                    self.store.patch_task(task_id, metadata=runtime_patch(finished_at=time.time()), last_error_code="node_provision_failed", last_error_message=message)
+                    self.store.transition_task(task_id, TaskStatus.FAILED.value, message=message)
+                    return
+            node_name = str(pod.get("spec", {}).get("nodeName") or status.get("hostIP") or "")
+            try:
+                logs = self._kubectl.logs(task.pod_name or "")
+            except Exception as exc:
+                message = f"kubectl logs failed: {exc}"
+                if task.metadata.get("auto_restart", True):
+                    self._mark_waiting_recovery(task_id, message, error_code="kubectl_logs_failed")
+                else:
+                    self.store.add_log_event(task_id, message, level="error", event_type="error")
+                    self.store.patch_task(task_id, metadata=runtime_patch(finished_at=time.time()), last_error_code="kubectl_logs_failed", last_error_message=message)
+                    self.store.transition_task(task_id, TaskStatus.FAILED.value, message=message)
+                return
+            http_status = detect_http_status(logs)
+            recoverable = detect_recoverable_error(logs)
+            session_id = detect_session_id(logs)
+            completion_detected = detect_completion_signal(logs)
+            goal_resume_required = detect_goal_resume_required(logs) and not completion_detected
+            runtime_values = {"last_heartbeat": time.time(), "pod_phase": phase}
+            latest_cli_output = next((line.strip() for line in reversed(logs.splitlines()) if line.strip()), "")
+            runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
+            if latest_cli_output and latest_cli_output != runtime.get("last_cli_output"):
+                self.store.add_log_event(task_id, latest_cli_output, event_type="log", session_id=task.session_id)
+                runtime_values["last_cli_output"] = latest_cli_output
+                runtime_values["last_cli_output_at"] = time.time()
+                runtime_values["last_progress_at"] = time.time()
+            elif phase != str(runtime.get("pod_phase") or ""):
+                runtime_values["last_progress_at"] = time.time()
+            if self.settings.traffic_monitor_enabled and phase == "Running":
+                try:
+                    traffic = self._kubectl.read_pod_traffic(task.pod_name or "")
+                except Exception as exc:
+                    traffic = None
+                    self.store.add_log_event(task_id, f"traffic probe failed: {exc}", level="warning", event_type="k8s")
+                if traffic:
+                    runtime_values["traffic_rx_bytes"], runtime_values["traffic_tx_bytes"] = traffic
+            metadata = runtime_patch(**runtime_values)
+            patch_kwargs = {"metadata": metadata, "node_name": node_name}
+            if session_id:
+                patch_kwargs["session_id"] = session_id
+            if http_status:
+                patch_kwargs.update({"last_http_status": http_status, "last_error_code": str(http_status), "last_error_message": f"detected http {http_status}", "retry_after_seconds": detect_retry_after(logs)})
+                previous_status = task.last_http_status
+                if previous_status != http_status:
+                    self.store.add_log_event(task_id, f"detected Codex/API HTTP {http_status}", level="error", event_type="error", http_status=http_status, retry_after_seconds=detect_retry_after(logs), session_id=task.session_id)
+            self.store.patch_task(task_id, **patch_kwargs)
+            if is_continuous_goal_task(task) and completion_detected:
+                try:
+                    self._kubectl.delete_task(task.pod_name or "")
+                    self.store.add_log_event(task_id, "completed goal pod deleted", event_type="k8s")
+                except Exception as exc:
+                    self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
+                self.store.patch_task(task_id, metadata=runtime_patch(exit_code=0, finished_at=time.time(), completion_detected=True, waiting_recovery=False))
+                self.store.transition_task(task_id, TaskStatus.SUCCEEDED.value, message="goal explicitly completed")
+                return
+            if task.metadata.get("auto_restart", True) and goal_resume_required:
+                try:
+                    self._kubectl.delete_task(task.pod_name or "")
+                except Exception as exc:
+                    self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
+                self._mark_goal_resume_required(task_id, latest_cli_output or "goal paused or blocked")
+                return
+            if task.metadata.get("auto_restart", True) and is_continuous_goal_task(task) and detect_stale_goal(logs) and not completion_detected:
+                try:
+                    self._kubectl.delete_task(task.pod_name or "")
+                    self.store.add_log_event(task_id, "stale goal pod deleted", event_type="k8s")
+                except Exception as exc:
+                    self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
+                self._mark_stale_goal(task_id, latest_cli_output or "stale goal; creating fresh task")
+                return
+            if phase == "Running" and task.metadata.get("auto_restart", True) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable):
+                try:
+                    self._kubectl.delete_task(task.pod_name or "")
+                except Exception as exc:
+                    self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
+                recoverable_reason = recoverable[1] if recoverable else f"http {http_status}"
+                reason = f"pod running recoverable signal; {recoverable_reason}"
+                self._mark_waiting_recovery(task_id, reason, http_status=http_status, retry_after_seconds=detect_retry_after(logs), error_code=str(http_status or recoverable_reason or "recoverable_error"))
+                return
+            if phase in {"Succeeded", "Failed"}:
+                exit_code = None
+                container_statuses = status.get("containerStatuses") or []
+                if container_statuses:
+                    terminated = (container_statuses[0].get("state") or {}).get("terminated") or {}
+                    exit_code = terminated.get("exitCode")
+                recoverable_exit = exit_code in RECOVERABLE_EXIT_CODES
+                if task.metadata.get("auto_restart", True) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable or recoverable_exit):
+                    try:
+                        self._kubectl.delete_task(task.pod_name or "")
+                    except Exception as exc:
+                        self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
+                    recoverable_reason = recoverable[1] if recoverable else f"exit_{exit_code}" if recoverable_exit else f"http {http_status}"
+                    reason = f"pod phase={phase} exit={exit_code}; {recoverable_reason}"
+                    self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
+                    self._mark_waiting_recovery(task_id, reason, http_status=http_status, retry_after_seconds=detect_retry_after(logs), error_code=str(http_status or recoverable_reason or "recoverable_error"))
+                    return
+                if phase == "Succeeded" and exit_code == 0 and is_continuous_goal_task(task) and not completion_detected:
+                    try:
+                        self._kubectl.delete_task(task.pod_name or "")
+                        self.store.add_log_event(task_id, "completed goal turn pod deleted", event_type="k8s")
+                    except Exception as exc:
+                        self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
+                    self._mark_goal_continuation(task_id, "goal turn completed; scheduling /goal resume", exit_code=exit_code)
+                    return
+                final = TaskStatus.FAILED.value if phase == "Failed" or http_status in RECOVERABLE_HTTP_STATUSES else TaskStatus.SUCCEEDED.value
+                self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)))
+                if final == TaskStatus.SUCCEEDED.value:
+                    try:
+                        self._kubectl.delete_task(task.pod_name or "")
+                        self.store.add_log_event(task_id, "completed pod deleted", event_type="k8s")
+                    except Exception as exc:
+                        self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
+                self.store.transition_task(task_id, final, message=f"pod phase={phase} exit={exit_code}")
+                return

@@ -1,0 +1,5 @@
+项目1-ai翻译-https://github.com/Altman-sam114/x113451/tree/smalldata_test（特殊分支）
+提示词：/goal x：阅读各md和已完成任务，v1.38-current-gap-to-koharu，继续向koharu改进优化，不断迭代，多开子agent智能调度加速，疯狂快速完成任务
+
+项目2-localllm-https://github.com/Altman-sam114/113
+提示词：/goal agentx：你自己寻找目标，不断迭代优化，循环调用子agent优化。优化ui、mac、ipad版，以及你不断寻找目标迭代优化下去

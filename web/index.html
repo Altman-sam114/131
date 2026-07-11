@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex Enterprise Control</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">CX</span>
+      <div>
+        <h1>Codex Enterprise Control</h1>
+        <p id="cluster-meta">loading</p>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="主导航">
+      <button class="active" data-view="monitor" type="button">监控台</button>
+      <button data-view="tasks" type="button">新建任务</button>
+      <button id="local-import-nav" data-view="local-import" type="button" hidden>读取本地任务</button>
+      <button data-view="stats" type="button">统计</button>
+      <button data-view="audit" type="button">审计</button>
+      <button data-view="users" type="button">用户</button>
+      <button data-view="settings" type="button">设置</button>
+    </nav>
+    <div class="top-actions">
+      <div class="theme-controls">
+        <button id="font-decrease" type="button" title="缩小字体">A-</button>
+        <button id="font-increase" type="button" title="放大字体">A+</button>
+        <button id="theme-toggle" type="button" title="切换日间/夜间模式">☾</button>
+      </div>
+      <label class="user-switch">用户
+        <select id="active-user"></select>
+      </label>
+      <button id="refresh-btn" type="button">刷新</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="view-monitor" class="view active">
+      <section class="hero-band monitor-hero">
+        <div>
+          <h2>运行态监控</h2>
+          <p id="monitor-subtitle">只读刷新，不自动启动任务。</p>
+        </div>
+        <div class="monitor-hero-pills">
+          <div class="scheduler-mode-control" role="group" aria-label="调度模式">
+            <span>TCP 调度</span>
+            <button id="scheduler-mode-normal" type="button" data-scheduler-mode="normal">普通模式</button>
+            <button id="scheduler-mode-beast" type="button" data-scheduler-mode="beast">Beast 模式</button>
+          </div>
+          <div id="scheduler-pill" class="scheduler-pill">scheduler idle</div>
+          <div id="monitor-health-pill" class="scheduler-pill muted">api check</div>
+        </div>
+      </section>
+      <div id="kpi-grid" class="kpi-grid"></div>
+      <div id="monitor-insights" class="monitor-insights"></div>
+      <div class="ops-grid">
+        <section class="panel span2">
+          <div class="section-title"><h2>实时任务</h2><span id="summary">0 tasks</span></div>
+          <div class="monitor-toolbar">
+            <label class="switch-row compact-switch"><span>只看异常</span><input id="monitor-problem-only" type="checkbox"></label>
+            <span id="monitor-problem-count" class="filter-count">0 异常</span>
+          </div>
+          <div id="monitor-grid" class="tv-grid"></div>
+        </section>
+        <aside class="panel">
+          <div class="section-title"><h2>警告提醒</h2><span id="alert-count">0</span></div>
+          <div id="alerts" class="alert-list"></div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="view-tasks" class="view">
+      <div class="task-manager-grid">
+        <section class="panel create-panel">
+          <div class="section-title"><h2>创建任务</h2><span>默认只创建，不立即启动 runner</span></div>
+          <form id="task-form">
+            <label>任务名<input name="title" required placeholder="repo-audit-001"></label>
+            <label>提示词<textarea name="prompt" required rows="8" placeholder="检查仓库并汇报问题"></textarea></label>
+            <label>Codex 启动命令<input name="command" id="command-input" required value="codex exec --sandbox danger-full-access --skip-git-repo-check"></label>
+            <div class="grid2">
+              <label>模型<select name="model" id="task-model"><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="5.5">5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option><option value="custom">自定义(手动输入)</option></select></label>
+              <label>推理强度<select name="reasoning_effort" id="task-reasoning"><option value="low">low</option><option value="medium">medium</option><option value="high" selected>high</option><option value="xhigh">xhigh</option></select></label>
+              <label>自定义模型名<input name="custom_model" id="task-custom-model" placeholder="ccswitch 本地映射模型名，如 glm-4.6" style="display:none"></label>
+              <label>归属用户<select name="owner" id="task-owner"></select></label>
+            </div>
+            <div class="switch-row"><span>Fast 服务层</span><input name="fast_mode" type="checkbox" id="task-fast-mode"></div>
+            <label>Git 账号<select name="git_account_id" id="task-git-account"><option value="">未绑定 Git 账号</option></select></label>
+            <label>工作目录<div class="input-action"><input name="project_dir" id="project-dir" placeholder="留空自动创建用户隔离目录"><button id="browse-workspace-btn" type="button">选择</button></div></label>
+            <div class="switch-row"><span>自动创建项目目录</span><input name="auto_create_project_dir" type="checkbox" id="task-auto-create" checked></div>
+            <div id="workspace-preview" class="workspace-preview"></div>
+            <details class="form-drawer advanced-task-config">
+              <summary>高级配置</summary>
+              <div class="drawer-body">
+                <div class="grid2">
+                  <label>网络模式<select name="network_mode"><option value="cluster">cluster</option><option value="restricted">restricted</option><option value="proxy">proxy</option><option value="host">host</option></select></label>
+                  <label>代理<input name="proxy" placeholder="http://proxy:8080"></label>
+                </div>
+                <label>环境变量<textarea name="env" rows="4" placeholder="KEY=value&#10;NO_PROXY=.svc,.cluster.local"></textarea></label>
+                <div class="grid2">
+                  <label>节点预置模式<select name="node_provision_mode" id="node-provision-mode"><option value="disabled">disabled</option><option value="autoscaler">autoscaler</option><option value="command">command</option></select></label>
+                  <label>节点选择器<input name="node_selector" placeholder="pool=codex,gpu=false"></label>
+                </div>
+                <label>节点预置命令<input name="node_provision_command" id="node-provision-command" placeholder="云厂商扩容命令或内部脚本"></label>
+                <div class="grid2"><label>CPU 限制<input name="cpu_limit" value="1000m"></label><label>内存限制<input name="memory_limit" value="1Gi"></label></div>
+              </div>
+            </details>
+            <div class="button-row"><button class="primary" type="submit">创建任务</button><button id="create-and-start" type="button">创建并启动</button></div>
+          </form>
+        </section>
+        <section class="panel span2 task-list-panel">
+          <div class="section-title"><h2>任务管理</h2><span>编辑提示词、恢复、停止、删除</span></div>
+          <div id="task-summary-strip" class="task-summary-strip"></div>
+          <div class="task-toolbar">
+            <label>搜索<input id="task-search" type="search" placeholder="任务名、ID、路径、Git"></label>
+            <label>状态<select id="task-status-filter"><option value="">全部状态</option><option value="pending">pending</option><option value="queued">queued</option><option value="running">running</option><option value="waiting_recovery">waiting_recovery</option><option value="succeeded">succeeded</option><option value="failed">failed</option><option value="canceled">canceled</option></select></label>
+            <label>用户<select id="task-owner-filter"><option value="">全部用户</option></select></label>
+            <label>排序<select id="task-sort-filter"><option value="updated_desc">更新时间 新到旧</option><option value="updated_asc">更新时间 旧到新</option><option value="severity_desc">异常优先</option><option value="status_asc">状态 A-Z</option><option value="owner_asc">用户 A-Z</option><option value="title_asc">任务名 A-Z</option></select></label>
+            <button id="task-filter-clear" type="button">清除</button>
+            <button id="task-export" type="button">导出</button>
+            <span id="task-filter-count" class="filter-count">0 / 0</span>
+          </div>
+          <div class="table-wrap"><table id="task-table" class="data-table task-table"></table></div>
+        </section>
+      </div>
+    </section>
+
+    <section id="view-local-import" class="view">
+      <section class="hero-band local-import-hero">
+        <div>
+          <h2>导入本地任务</h2>
+          <p>选择已有项目目录，恢复最近会话或在原目录创建新会话。</p>
+        </div>
+        <button id="import-local-task-btn" class="primary import-local-task" type="button">选择文件夹</button>
+      </section>
+      <section class="panel local-import-workbench">
+        <div class="local-import-toolbar">
+          <div><strong>待导入文件夹</strong><span id="local-import-count">0 项</span></div>
+          <div class="button-row"><button id="local-import-clear" type="button">清空</button><button id="local-import-all" class="primary" type="button" disabled>批量创建并启动</button></div>
+        </div>
+        <div id="local-import-list" class="local-import-list"><div class="local-import-empty"><strong>尚未选择文件夹</strong><span>可在 Finder 中按住 Shift 或 Command 一次选择多个目录。</span></div></div>
+      </section>
+    </section>
+
+    <section id="view-stats" class="view">
+      <section class="panel full-panel">
+        <div class="section-title"><h2>统计中心</h2><label class="inline-select">窗口<select id="stats-window"><option value="1m">1 分钟</option><option value="5m" selected>5 分钟</option><option value="30m">30 分钟</option><option value="1h">1 小时</option></select></label></div>
+        <div id="stats-summary" class="kpi-grid compact"></div>
+        <div id="stats-quality-banner" class="stats-quality-banner"></div>
+        <div class="stats-chart-shell">
+          <div class="chart-topline"><strong>实时吞吐画像</strong><div id="stats-chart-pills" class="chart-metric-pills"></div></div>
+          <svg id="stats-chart" class="chart" viewBox="0 0 900 260" role="img" aria-label="统计图表"></svg>
+        </div>
+        <div class="stats-sample-panel">
+          <div class="section-title"><h2>最近采样</h2><span>按时间核对图表数据</span></div>
+          <div class="table-wrap"><table id="stats-sample-table" class="data-table compact-table"></table></div>
+        </div>
+        <div class="stats-detail-grid">
+          <section class="stats-detail-card">
+            <div class="section-title"><h2>吞吐表</h2><span>throughput</span></div>
+            <div id="throughput-meta" class="stats-table-meta"></div>
+            <div class="table-wrap"><table id="throughput-table" class="data-table compact-table"></table></div>
+          </section>
+          <section class="stats-detail-card">
+            <div class="section-title"><h2>网络上传下载</h2><span>rx / tx</span></div>
+            <div id="network-meta" class="stats-table-meta"></div>
+            <div class="table-wrap"><table id="network-table" class="data-table compact-table"></table></div>
+          </section>
+          <section class="stats-detail-card">
+            <div class="section-title"><h2>节点磁盘 I/O</h2><span>disk io</span></div>
+            <div id="disk-meta" class="stats-table-meta"></div>
+            <div class="table-wrap"><table id="disk-table" class="data-table compact-table"></table></div>
+          </section>
+          <section class="stats-detail-card">
+            <div class="section-title"><h2>任务运行快照</h2><span>tasks</span></div>
+            <div id="task-metrics-meta" class="stats-table-meta"></div>
+            <div class="table-wrap"><table id="task-metrics-table" class="data-table compact-table"></table></div>
+          </section>
+        </div>
+      </section>
+      <div class="stats-grid">
+        <section class="panel stat-card"><div class="section-title"><h2>吞吐趋势</h2><span>throughput</span></div><strong id="throughput-value">0 B/s</strong><small>最近采样综合速率</small><svg id="throughput-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="吞吐趋势"></svg></section>
+        <section class="panel stat-card"><div class="section-title"><h2>任务速度</h2><span>tasks</span></div><strong id="task-speed-value">0/min</strong><small>完成速率与运行耗时</small><svg id="task-speed-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="任务速度"></svg></section>
+        <section class="panel stat-card"><div class="section-title"><h2>网络上传下载</h2><span>network</span></div><strong id="network-value">0 B/s</strong><small>rx / tx 实时速率</small><svg id="network-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="网络上传下载"></svg></section>
+        <section class="panel stat-card"><div class="section-title"><h2>节点磁盘写入</h2><span>disk</span></div><strong id="disk-value">0 B/s</strong><small>节点块设备写入速率</small><svg id="disk-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="节点磁盘写入"></svg></section>
+        <section class="panel stat-card distribution-card"><div class="section-title"><h2>任务状态分布</h2><span>status</span></div><strong id="status-distribution-value">0 tasks</strong><small>当前窗口任务构成</small><svg id="status-distribution-chart" class="mini-chart distribution-chart" viewBox="0 0 420 150" role="img" aria-label="任务状态分布"></svg><div id="status-distribution-detail" class="status-detail-list"></div></section>
+      </div>
+    </section>
+
+    <section id="view-audit" class="view">
+      <div class="audit-grid">
+        <section class="panel"><div class="section-title"><h2>任务索引</h2><span>按任务查看数据库记录</span></div><div id="audit-task-list" class="audit-task-list"></div></section>
+        <section class="panel span2">
+          <div class="section-title"><h2 id="audit-title">平台审计</h2><span id="audit-state">最近记录</span></div>
+          <div id="audit-summary" class="audit-summary"></div>
+          <form id="audit-filter-form" class="audit-filter">
+            <input name="actor" placeholder="actor">
+            <input name="action" placeholder="action">
+            <select name="target_type"><option value="">全部对象</option><option value="task">task</option><option value="git_account">git_account</option><option value="users">users</option><option value="groups">groups</option><option value="alert">alert</option><option value="alert_rule">alert_rule</option></select>
+            <input name="target_id" placeholder="target id">
+            <button type="submit">筛选</button>
+            <button id="audit-filter-clear" type="button">清除</button>
+            <button id="audit-export" type="button">导出</button>
+          </form>
+          <div class="table-wrap"><table id="audit-table" class="data-table"></table></div>
+        </section>
+      </div>
+    </section>
+
+    <section id="view-users" class="view">
+      <section class="user-hero">
+        <div>
+          <span class="eyebrow">Identity & operations</span>
+          <h2>用户与平台治理</h2>
+          <p id="user-hero-copy">成员、分组、Git 连接、告警和运维状态集中管理。</p>
+        </div>
+        <div class="user-hero-meta">
+          <span id="user-active-principal">admin / platform</span>
+          <strong id="user-active-scope">管理员视图</strong>
+        </div>
+      </section>
+      <div id="user-panel-errors" class="panel-error-banner"></div>
+      <div id="user-summary-strip" class="user-summary-strip"></div>
+      <div class="user-subtabs" role="tablist" aria-label="用户管理分区">
+        <button id="tab-members" class="active" data-user-tab-target="members" type="button" role="tab" aria-controls="panel-members" aria-selected="true">成员</button>
+        <button id="tab-groups" data-user-tab-target="groups" type="button" role="tab" aria-controls="panel-groups" aria-selected="false">分组策略</button>
+        <button id="tab-git" data-user-tab-target="git" type="button" role="tab" aria-controls="panel-git" aria-selected="false">Git 连接</button>
+        <button id="tab-alerts" data-user-tab-target="alerts" type="button" role="tab" aria-controls="panel-alerts" aria-selected="false">告警规则</button>
+        <button id="tab-ops" data-user-tab-target="ops" type="button" role="tab" aria-controls="panel-ops" aria-selected="false">运维状态</button>
+      </div>
+      <div class="users-grid">
+        <section id="panel-members" class="panel identity-panel active" data-user-tab-panel="members" role="tabpanel" aria-labelledby="tab-members">
+          <div class="section-title"><h2>用户管理</h2><span>admin / user</span></div>
+          <div class="user-filter-toolbar">
+            <input id="user-filter-query" placeholder="搜索用户 / 分组">
+            <select id="user-filter-role"><option value="">全部角色</option><option value="admin">admin</option><option value="user">user</option></select>
+            <select id="user-filter-group"><option value="">全部分组</option></select>
+            <span id="user-filter-count" class="filter-count">0 users</span>
+            <button id="user-filter-clear" type="button">清除</button>
+          </div>
+          <div id="user-list" class="user-list"></div>
+          <details class="form-drawer">
+            <summary>添加用户</summary>
+            <form id="user-form" class="inline-form">
+              <input name="name" placeholder="用户名" required>
+              <input name="group" placeholder="分组" value="default">
+              <select name="role"><option value="user">user</option><option value="admin">admin</option></select>
+              <button type="submit">添加</button>
+            </form>
+          </details>
+        </section>
+        <section id="panel-git" class="panel git-panel" data-user-tab-panel="git" role="tabpanel" aria-labelledby="tab-git">
+          <div class="section-title"><h2>Git 账号连接</h2><span>secret reference</span></div>
+          <div id="git-list" class="integration-list"></div>
+          <details class="form-drawer">
+            <summary>连接 Git 账号</summary>
+            <form id="git-form" class="git-form">
+              <div class="grid2">
+                <label>归属用户<select name="owner" id="git-owner"></select></label>
+                <label>平台<select name="provider"><option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="gitea">Gitea</option><option value="ssh">SSH Git</option></select></label>
+              </div>
+              <div class="grid2">
+                <label>显示名<input name="label" placeholder="work-github"></label>
+                <label>用户名<input name="username" placeholder="octocat"></label>
+              </div>
+              <div class="grid2">
+                <label>认证类型<select name="auth_type"><option value="secret_ref">Token Secret</option><option value="ssh_secret_ref">SSH Secret</option><option value="oauth_ref">OAuth Reference</option></select></label>
+                <label>Secret 引用<input name="secret_ref" placeholder="k8s-secret:name/key 或 vault:path"></label>
+              </div>
+              <label>仓库范围<input name="repo_scope" placeholder="org/* 或 owner/repo"></label>
+              <button type="submit">保存 Git 账号</button>
+            </form>
+          </details>
+        </section>
+        <section id="panel-groups" class="panel group-panel" data-user-tab-panel="groups" role="tabpanel" aria-labelledby="tab-groups">
+          <div class="section-title"><h2>分组策略</h2><span>workspace isolation</span></div>
+          <div id="group-policy" class="policy-box"></div>
+          <details class="form-drawer">
+            <summary>添加分组策略</summary>
+            <form id="group-form" class="group-form">
+              <div class="grid2">
+                <label>组名<input name="name" placeholder="team-a" required></label>
+                <label>最大并发<input name="max_concurrent_tasks" type="number" min="1" value="4"></label>
+              </div>
+              <label>描述<input name="description" placeholder="应用团队"></label>
+              <label>工作区根目录<input name="workspace_root" placeholder="留空使用平台默认"></label>
+              <button type="submit">添加分组</button>
+            </form>
+          </details>
+        </section>
+        <section id="panel-alerts" class="panel alert-panel" data-user-tab-panel="alerts" role="tabpanel" aria-labelledby="tab-alerts">
+          <div class="section-title"><h2>告警规则</h2><span>alert rules</span></div>
+          <div id="alert-rule-list" class="integration-list"></div>
+          <details class="form-drawer">
+            <summary>新增告警规则</summary>
+            <form id="alert-rule-form" class="git-form">
+              <div class="grid2">
+                <label>名称<input name="name" placeholder="High failure count" required></label>
+                <label>级别<select name="severity"><option value="warning">warning</option><option value="critical">critical</option><option value="info">info</option></select></label>
+              </div>
+              <div class="grid2">
+                <label>指标<select name="metric"><option value="tasks.rate_limited">tasks.rate_limited</option><option value="tasks.waiting_recovery">tasks.waiting_recovery</option><option value="tasks.failed">tasks.failed</option><option value="tasks.running">tasks.running</option><option value="disk.root.free_ratio">disk.root.free_ratio</option><option value="database.git_accounts">database.git_accounts</option></select></label>
+                <label>条件<div class="condition-row"><select name="operator"><option value=">">&gt;</option><option value=">=">&gt;=</option><option value="<">&lt;</option><option value="<=">&lt;=</option><option value="==">==</option></select><input name="threshold" type="number" step="0.01" value="0"></div></label>
+              </div>
+              <button type="submit">保存告警规则</button>
+            </form>
+          </details>
+        </section>
+        <section id="panel-ops" class="panel ops-panel-card" data-user-tab-panel="ops" role="tabpanel" aria-labelledby="tab-ops"><div class="section-title"><h2>运维监控</h2><span>platform ops</span></div><div id="ops-panel" class="ops-panel"></div></section>
+      </div>
+    </section>
+
+    <section id="view-settings" class="view">
+      <div class="settings-grid">
+        <section class="panel settings-panel">
+          <div class="section-title"><h2>平台设置</h2><span>持久化到 data/settings.json</span></div>
+          <div id="settings-summary-strip" class="settings-summary-strip"></div>
+          <form id="settings-form">
+            <div class="settings-tabs" role="tablist" aria-label="平台设置分区">
+              <button id="settings-tab-base" class="active" data-settings-tab="base" type="button" role="tab" aria-controls="settings-panel-base" aria-selected="true">基础</button>
+              <button id="settings-tab-auth" data-settings-tab="auth" type="button" role="tab" aria-controls="settings-panel-auth" aria-selected="false">认证</button>
+              <button id="settings-tab-throughput" data-settings-tab="throughput" type="button" role="tab">吞吐调度</button>
+              <button id="settings-tab-recovery" data-settings-tab="recovery" type="button" role="tab" aria-controls="settings-panel-recovery" aria-selected="false">恢复调度</button>
+              <button id="settings-tab-governance" data-settings-tab="governance" type="button" role="tab" aria-controls="settings-panel-governance" aria-selected="false">统计审计</button>
+            </div>
+            <div id="settings-panel-base" class="settings-panel-body active" data-settings-panel="base" role="tabpanel" aria-labelledby="settings-tab-base">
+              <div class="settings-section-heading"><strong>任务默认值</strong><span>影响新建任务的模型、命令和工作区策略。</span></div>
+              <label>默认启动命令<input name="default_command" id="settings-default-command"></label>
+              <div class="grid2"><label>默认模型<select name="default_model" id="settings-default-model"><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="5.5">5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option></select></label><label>默认推理强度<select name="default_reasoning_effort" id="settings-default-reasoning"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label></div>
+              <div class="switch-row"><span>默认启用 Fast 服务层</span><input name="default_fast_mode" type="checkbox" id="settings-default-fast"></div>
+              <label>默认项目根目录<input name="default_project_root" id="settings-project-root"></label>
+              <label>用户工作区根目录<input name="user_workspace_root" id="settings-user-root" placeholder="留空使用 default_project_root/users"></label>
+              <div class="switch-row"><span>默认自动创建项目目录</span><input name="auto_create_project_dir" type="checkbox" id="settings-auto-create"></div>
+              <div id="mac-worker-status" class="settings-summary-strip" hidden></div>
+            </div>
+            <div id="settings-panel-auth" class="settings-panel-body" data-settings-panel="auth" role="tabpanel" aria-labelledby="settings-tab-auth" hidden>
+              <div class="settings-section-heading"><strong>Codex 与 API 认证</strong><span>只保存路径和开关，不在前端展示真实凭据。</span></div>
+              <div class="switch-row"><span>后续 nodes 默认挂载外部 .codex</span><input name="use_external_codex_config" type="checkbox" id="settings-codex-enabled"></div>
+              <label>外部 .codex 路径<input name="external_codex_path" id="settings-codex-path" placeholder="/home/user/.codex"></label>
+              <label>挂载到 runner 内路径<input name="codex_mount_path" id="settings-codex-mount" value="/root/.codex"></label>
+              <div class="switch-row"><span>API 自动检测</span><input name="api_key_monitor_enabled" type="checkbox" id="settings-api-monitor"></div>
+              <div class="grid2"><label>API 检测间隔<select name="api_probe_interval" id="settings-api-interval"><option value="1m">1 分钟</option><option value="5m">5 分钟</option><option value="15m">15 分钟</option><option value="30m">半小时</option></select></label><label>API 检测模型<select name="api_probe_model" id="settings-api-model"><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="5.5">5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option></select></label></div>
+              <label id="settings-mac-mode-row" hidden>Mac 调度模式<select name="local_mac_execution_mode" id="settings-mac-mode"><option value="normal">普通模式</option><option value="beast">Beast 模式</option></select></label>
+            </div>
+            <div id="settings-panel-recovery" class="settings-panel-body" data-settings-panel="recovery" role="tabpanel" aria-labelledby="settings-tab-recovery" hidden>
+              <div class="settings-section-heading"><strong>恢复调度</strong><span>控制 API 恢复后任务重启节奏和拥塞窗口。</span></div>
+              <div class="switch-row"><span>错误恢复后自动重启</span><input name="auto_recover_enabled" type="checkbox" id="settings-auto-recover"></div>
+              <div class="switch-row"><span>Beast mode 立即恢复</span><input name="recovery_beast_mode" type="checkbox" id="settings-beast-mode"></div>
+              <div class="grid2"><label>恢复等待秒数<input name="recover_delay_seconds" id="settings-recover-delay" type="number" min="0" value="60"></label><label>最大恢复窗口<input name="recovery_max_window" id="settings-recovery-max-window" type="number" min="1" value="16"></label></div>
+              <div class="grid2"><label>批次确认秒数<input name="recovery_confirm_seconds" id="settings-recovery-confirm" type="number" min="1" value="20"></label><label>限流回退秒数<input name="recovery_backoff_seconds" id="settings-recovery-backoff" type="number" min="0" value="60"></label></div>
+              <div class="grid2"><label>无进展异常秒数<input name="session_stall_timeout_seconds" id="settings-session-stall-timeout" type="number" min="60" value="300"></label></div>
+            </div>
+            <div id="settings-panel-throughput" class="settings-panel-body" data-settings-panel="throughput" role="tabpanel" aria-labelledby="settings-tab-throughput" hidden>
+              <div class="settings-section-heading"><strong id="settings-throughput-title">本地 Docker 吞吐调度</strong><span>自动调度 Codex CLI 任务，维持最高 token 吞吐率。</span></div>
+              <div class="switch-row" id="settings-local-docker-row"><span>本地 Docker 模式</span><input name="local_docker_mode" type="checkbox" id="settings-local-docker-mode"></div>
+              <div class="switch-row"><span>吞吐调度器</span><input name="throughput_scheduler_enabled" type="checkbox" id="settings-throughput-sched"></div>
+              <div class="switch-row"><span>至少保持一个任务常驻运行</span><input name="local_keep_one_running" type="checkbox" id="settings-keep-one-running"></div>
+              <div class="switch-row"><span>Beast 模式（强制全跑）</span><input name="throughput_beast_mode" type="checkbox" id="settings-throughput-beast"></div>
+              <div class="grid2"><label>最大并发数<input name="throughput_max_concurrent" id="settings-throughput-max" type="number" min="1" value="8"></label><label>最小并发数<input name="throughput_min_concurrent" id="settings-throughput-min" type="number" min="1" value="1"></label></div>
+              <div class="grid2"><label>探测间隔秒数<input name="throughput_probe_interval" id="settings-throughput-probe" type="number" min="1" value="5"></label></div>
+            </div>
+            <div id="settings-panel-governance" class="settings-panel-body" data-settings-panel="governance" role="tabpanel" aria-labelledby="settings-tab-governance" hidden>
+              <div class="settings-section-heading"><strong>治理与记录</strong><span>控制统计图表、审计包和用户权限入口。</span></div>
+              <div class="switch-row"><span>统计采集/图表</span><input name="statistics_enabled" type="checkbox" id="settings-stats"></div>
+              <div class="switch-row"><span>审计数据包页面</span><input name="audit_enabled" type="checkbox" id="settings-audit"></div>
+              <div class="switch-row"><span>用户权限</span><input name="users_enabled" type="checkbox" id="settings-users-enabled"></div>
+              <label>默认统计窗口<select name="stats_window" id="settings-stats-window"><option value="1m">1 分钟</option><option value="5m">5 分钟</option><option value="30m">30 分钟</option><option value="1h">1 小时</option></select></label>
+            </div>
+            <div class="button-row settings-actions"><button id="settings-save-btn" class="primary" type="submit">保存设置</button><button id="import-codex-btn" type="button">设外部 .codex 为默认</button><span id="settings-save-state" class="save-state">未修改</span></div>
+          </form>
+        </section>
+        <section class="panel settings-panel"><div class="section-title"><h2>API key 状态</h2><span id="auth-state">未检测</span></div><div class="auth-panel"><div id="auth-detail" class="metrics">loading</div><button id="probe-auth-btn" type="button">立即检测</button></div><details class="config-drawer"><summary>当前集群配置</summary><pre id="config-dump" class="dump"></pre></details></section>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="detail-dialog"><form method="dialog"><header><h2 id="detail-title">详情</h2><button type="button" value="close" data-dialog-close>关闭</button></header><div id="detail-summary" class="detail-summary" hidden></div><div id="detail-log-table" class="detail-log-table" hidden></div><pre id="detail-text"></pre></form></dialog>
+  <dialog id="terminal-dialog" class="terminal-dialog"><div class="terminal-shell"><header><div><h2 id="terminal-title">任务终端</h2><span id="terminal-status"></span></div><button type="button" data-dialog-close>关闭</button></header><pre id="terminal-output" class="terminal-output"></pre><form id="terminal-continue-form" class="terminal-input-row"><textarea id="terminal-prompt" name="prompt" rows="2" placeholder="输入新提示词继续此会话" required></textarea><button class="primary" type="submit">继续</button></form></div></dialog>
+  <dialog id="edit-dialog"><form id="edit-form" method="dialog"><header><h2>编辑任务</h2><button type="button" value="close" data-dialog-close>关闭</button></header><div class="dialog-body edit-dialog-body"><div id="edit-context" class="edit-context"></div><input type="hidden" name="id"><label>任务名<input name="title" required></label><label>提示词<textarea name="prompt" rows="10" required></textarea></label><label>启动命令<input name="command"></label><label>Git 账号<select name="git_account_id" id="edit-git-account"><option value="">未绑定 Git 账号</option></select></label><div class="button-row edit-actions"><button class="primary" value="save">保存</button></div></div></form></dialog>
+  <dialog id="run-confirm-dialog"><form method="dialog"><header><h2 id="run-confirm-title">确认运行</h2><button type="button" value="close" data-dialog-close>关闭</button></header><div class="dialog-body run-confirm-body"><p id="run-confirm-message" class="confirm-warning"></p><dl id="run-confirm-details" class="confirm-details"></dl><div class="button-row confirm-actions"><button id="run-confirm-cancel" type="button" value="cancel">取消</button><button id="run-confirm-approve" class="primary" type="button" value="approve">确认执行</button></div></div></form></dialog>
+  <dialog id="workspace-dialog"><form method="dialog"><header><h2 id="workspace-dialog-title">选择工作目录</h2><button type="button" value="close" data-dialog-close>关闭</button></header><div class="workspace-picker"><div class="picker-path" id="workspace-current"></div><div class="button-row"><button id="workspace-parent" type="button">上级</button><button id="workspace-use-current" class="primary" type="button">使用当前目录</button></div><div id="workspace-list" class="workspace-list"></div></div></form></dialog>
+  <script>
+    (function() {
+      var theme = localStorage.getItem('codex-theme') || 'dark';
+      var fontSize = localStorage.getItem('codex-font-size') || '13';
+      document.documentElement.setAttribute('data-theme', theme);
+      document.documentElement.style.setProperty('--font-size', fontSize + 'px');
+    })();
+  </script>
+  <script src="/app.js"></script>
+</body>
+</html>

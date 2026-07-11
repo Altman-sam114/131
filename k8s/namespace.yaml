@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: codex-tasks
+  labels:
+    app.kubernetes.io/name: k8s-codex
+    app.kubernetes.io/part-of: codex-task-platform
+    app.kubernetes.io/component: task-runtime

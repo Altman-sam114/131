@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.k8scodex.worker</string>
+  <key>UserName</key>
+  <string>__WORKER_USER__</string>
+  <key>WorkingDirectory</key>
+  <string>__ROOT_DIR__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON_BIN__</string>
+    <string>-m</string>
+    <string>app.mac_worker_service</string>
+    <string>--socket</string>
+    <string>/Users/Shared/k8scodex/worker.sock</string>
+    <string>--token-file</string>
+    <string>/Users/Shared/k8scodex/worker.token</string>
+    <string>--allowed-root</string>
+    <string>__WORKSPACE_ROOT__</string>
+    <string>--allowed-root</string>
+    <string>__LOCAL_IMPORT_ROOT__</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__WORKER_HOME__</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/Shared/k8scodex/worker.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/Shared/k8scodex/worker.err.log</string>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>

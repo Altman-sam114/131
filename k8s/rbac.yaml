@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codex-runner
+  namespace: codex-tasks
+  labels:
+    app.kubernetes.io/name: k8s-codex
+    app.kubernetes.io/component: runner
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: codex-task-manager
+  namespace: codex-tasks
+  labels:
+    app.kubernetes.io/name: k8s-codex
+    app.kubernetes.io/component: task-manager-rbac
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: codex-task-manager
+  namespace: codex-tasks
+  labels:
+    app.kubernetes.io/name: k8s-codex
+    app.kubernetes.io/component: task-manager-rbac
+subjects:
+  - kind: ServiceAccount
+    name: codex-runner
+    namespace: codex-tasks
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: codex-task-manager
