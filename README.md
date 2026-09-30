@@ -20,6 +20,18 @@ tests/                  # 验证说明和冒烟测试
 
 ## 启动 WebUI
 
+### 跨平台一键启动
+
+项目根目录的 `start_service.py` 是统一入口：macOS / Linux 双击或执行 `start_service.command` / `start_service.sh`，Windows 双击 `start_service.bat`。它会优先启动本机已登录的 Codex CLI 模式，在浏览器打开自动任务页；终端按 **Ctrl+C** 会干净地停止服务并保存调度状态。
+
+```bash
+python3 start_service.py             # macOS / Linux，直接使用 codex exec
+python start_service.py               # Windows，自动使用 local-win
+python3 start_service.py --mode simulator  # 不调用 CLI 的界面预览
+```
+
+本机 CLI 模式不读取或配置 OpenAI API key，直接复用当前用户的 `codex login` 会话。自动任务默认模型为 `gpt-6-astra`，可选 `gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-luna`、GPT-5.6 系列以及 Max / Ultra 思考强度。
+
 使用项目指定虚拟环境：
 
 ```bash
@@ -38,6 +50,49 @@ CODEX_CLUSTER_HOST=0.0.0.0 CODEX_CLUSTER_PORT=8080 python run.py
 macOS 本地预览和部署请看 [md/mac-deployment.md](md/mac-deployment.md)。`local-mac` 一条龙见 [md/local-mac.md](md/local-mac.md)。
 
 后端只用 Python 标准库，**不需要 pip install**。
+
+### 项目与会话工作台
+
+默认任务页按项目 → 会话 → 执行轮次组织，提供提示词输入、模型选择、CLI 输出、会话移动/归档/回收站，以及目标、自动重连、预约和限时运行。
+
+不消耗模型额度的独立预览：
+
+```bash
+python3 scripts/preview_workbench.py
+```
+
+访问 `http://127.0.0.1:18084`。预览只运行模拟器，使用独立临时数据；页面明确标记模拟模式。需要保留同一份预览数据时，可把启动日志中的 Data 路径传给 `CONSOLE_PREVIEW_DATA_DIR` 后重新启动。
+
+实际使用本机 CLI 时运行 `python3 scripts/run_workbench.py --port 18085`，状态默认保存在 `~/.local/share/k8scodex/workbench`。点击开始任务会使用本机 Codex 配置并产生真实调用。预约、恢复和到点停止要求控制平面持续运行；关闭网页不停止后台任务。
+
+实现、验证和服务器协议接入边界见 [工作台交付说明](reports/workbench-v5-2026-09-19.md)。
+
+### 自动任务启动器与夜间接力
+
+侧栏 **自动任务**（`/#automations`）提供月历 / 周历、当天时间线、计划卡片、下一次启动时间和最近 100 次执行记录。新建计划时预设提示词、已有项目文件夹、模型、思考强度，以及单次、每隔 N 小时、每天或每周的启动规则。模型建议读取本机 Codex 的模型缓存，也可以输入模型 ID；缓存不保证当前账号一定能使用该模型。每日 / 每周规则使用保存的 IANA 时区，日历按浏览器时区显示。
+
+**三轮接力**一次保存三个独立任务，默认在下一个 01:00、06:00、11:00 启动；日期、时间、提示词均可修改，各轮还可覆盖项目、模型和思考强度。默认只执行这一轮，可选每天重复。默认每次新开 CLI 会话；普通重复计划也可选择延续该计划上一轮的有效会话。新会话不保留聊天上下文，但同一个项目目录中的文件修改会保留。
+
+每轮默认不限时，任务完成或 CLI 因额度 / 错误退出后结束；可选 20 分钟等最长运行时长。平台不会为这些计划立即重试、自动恢复或自动重复已经完成的任务。**5 小时是用户设置的启动间隔，并不检测、重置或保证 Plus 额度恢复，也不保证单个任务耗尽可用额度。** 日历与执行记录不伪造额度读数。
+
+本机运行（复用本机 Codex CLI 登录）：
+
+```bash
+python3 scripts/run_workbench.py --port 18085
+# macOS：服务运行期间防止空闲睡眠，适合夜间调度
+python3 scripts/run_workbench.py --port 18085 --keep-awake
+```
+
+打开 `http://127.0.0.1:18085/#automations`。关闭网页不会停止调度；电脑和服务必须保持运行。防空闲睡眠不等于开机唤醒，关机、主动睡眠或合盖仍可能中断调度。该功能不会自动安装后台登录服务。Windows 的每日 / 每周时区支持需要 `requirements-windows.txt` 中的 `tzdata`。
+
+- 计划与触发记录保存到工作台数据目录的 `automations.db`，CLI 执行复用现有任务 / 会话工作台，可查看日志、停止和追踪结果。仅本机回环地址上的管理员可管理自动计划，文件夹沿用本机目录白名单。
+- 同项目未结束时默认跳过下一轮；关闭此选项允许独立新会话并发，继续同一会话时仍避免重叠。并发容量不足先等待，重复计划超过下一轮时间的等待执行会取消。
+- 服务晚于计划超过 5 分钟视为漏执行：可选择恢复后合并补跑一次，或跳过。不会补跑所有历史触发。暂停后重新启用仅安排未来时间；已结束的单次任务需修改时间或手动运行。
+- 暂停 / 归档停止后续触发，保留记录，不停止已启动的 CLI。需要中断时，在执行记录中打开会话并点击停止。
+- 每个自动触发先持久化唯一记录，再创建带触发标识的任务；重启时关联已有任务，避免重复创建。与现有任务仓库一样，一个数据目录应只运行一个控制平面实例。
+- 新接口：`GET/POST /api/automations`、`PATCH/DELETE /api/automations/{id}`、`POST /api/automations/{id}/run`、`POST /api/automations/batch`、`POST /api/automations/preview`、`GET /api/automations/options`、`GET /api/automations/folders`。
+
+启动器、模型菜单和自动任务编辑器已通过 Python/JavaScript 语法检查；回归测试及一次 `gpt-5.6-luna` low 的短 CLI 健康检查已完成。
 
 ```bash
 # simulator 预览
@@ -296,3 +351,21 @@ curl -fsS http://127.0.0.1:18084/api/tasks/<task_id>/stop \
 ## 当前边界
 
 这是基础版本，已把任务/CLI/Pod/WebUI/错误检测、API 监测、拥塞窗口式恢复调度、workspace 挂载和完成 Pod 清理链路跑通。runner 里的 Codex 默认使用 `danger-full-access`，隔离边界放在单任务 Pod、hostPath workspace 和只读 `.codex` 种子上，避免 bubblewrap 在 Kubernetes 容器里权限不足。
+
+### Codex App 历史同步与存储管理
+
+工作台左下角的 **Codex App → 同步记录** 可读取本机项目、主会话、置顶及归档状态。默认来源为 `~/.codex`，可通过 `CODEX_HISTORY_HOME` 指定其他本机 Codex 目录。同步只保存轻量目录索引；打开会话后按页读取原 JSONL，不启动 Codex、不复制整份日志，也不回写 App 数据。搜索涵盖标题、项目与提示词摘要。工作台的重命名、移动、置顶、归档和回收站仅作用于自己的记录。历史消息可复用为新任务；“导出已载入”导出当前页面范围，不代表完整日志。
+
+也可以单独同步到正式工作台的数据目录，无需启动执行服务：
+
+```bash
+python3 scripts/sync_codex_history.py
+# 自定义源和目标目录
+python3 scripts/sync_codex_history.py --codex-home /path/to/.codex --data-dir /path/to/workbench-data
+```
+
+工作空间导航中的独立 **存储** 页面可选择已登记项目、Codex 数据或工作台数据，查看逻辑大小、分配大小、目录占用和磁盘剩余空间。扫描按需执行，8 秒 / 20 万文件上限，超限标注部分统计。只对完整扫描中的已识别缓存提供清理预览，确认后调用系统 `trash`；支持系统回收站恢复，不提供永久删除。源历史、工作台状态、Git 跟踪文件和有工作台任务运行的项目受到保护。移入回收站通常不会立即释放磁盘空间；本工具不会清空回收站。外部程序的文件使用情况无法完整检测，整理前应关闭相关程序。
+
+本机历史与存储接口仅向回环地址上的管理员开放。现有用户选择器不是正式网络认证；多用户远程部署需要先接入真正的认证与授权。
+
+详细实现、普通/Beast 模式、本会话累计工作与新 agent 接手须知统一见 [分析与交接报告](reports/codexplusplus-analysis-2026-09-19.md)。智能管控默认展开，窄屏放在会话下方；存储支持直接访问 `/#storage`。

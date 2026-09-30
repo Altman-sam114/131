@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass
@@ -101,7 +102,27 @@ class SessionAnomaly:
     retry_after_seconds: int | None = None
 
 
+def cli_policy_text(text: str, *, errors=False) -> str:
+    """Separate structured CLI errors from agent/tool content and optional plugins."""
+    if re.search(r'\bWARN\s+codex_core_plugins::(?:manager|manifest):', text):
+        return ''
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError):
+        return text
+    if not isinstance(payload, dict) or 'type' not in payload:
+        return text
+    if payload['type'] in {'error', 'turn.failed'}:
+        return json.dumps(payload, ensure_ascii=False)
+    if not errors:
+        item = payload.get('item')
+        if isinstance(item, dict) and item.get('type') == 'agent_message':
+            return str(item.get('text') or '')
+    return ''
+
+
 def detect_http_status(text: str) -> int | None:
+    text = cli_policy_text(text, errors=True)
     match = ERROR_STATUS_RE.search(text)
     if match:
         return int(match.group(1))
@@ -129,28 +150,34 @@ def detect_retry_after(text: str) -> int | None:
 
 
 def detect_session_id(text: str) -> str | None:
+    try:
+        payload = json.loads(text)
+        if isinstance(payload, dict) and payload.get('type') == 'thread.started':
+            return payload.get('thread_id')
+    except (ValueError, TypeError):
+        pass
     match = SESSION_RE.search(text)
     return match.group(1) if match else None
 
 
 def detect_completion_signal(text: str) -> bool:
     """Recognize explicit completion text without treating a quiet turn as success."""
-    value = str(text or "").strip()
+    value = cli_policy_text(str(text or "")).strip()
     return bool(value) and any(pattern.search(value) for pattern in COMPLETION_PATTERNS)
 
 
 def detect_stale_goal(text: str) -> bool:
-    return bool(STALE_GOAL_RE.search(text))
+    return bool(STALE_GOAL_RE.search(cli_policy_text(text)))
 
 
 def detect_goal_resume_required(text: str) -> bool:
     """Recognize an existing goal that Codex reports as paused or blocked."""
-    return bool(GOAL_RESUME_REQUIRED_RE.search(str(text or "")))
+    return bool(GOAL_RESUME_REQUIRED_RE.search(cli_policy_text(str(text or ""))))
 
 
 def detect_text_anomaly(text: str) -> SessionAnomaly | None:
-    value = str(text or "")
-    if LOCAL_TOOL_NOISE_RE.search(value):
+    value = cli_policy_text(str(text or ""), errors=True)
+    if not value or LOCAL_TOOL_NOISE_RE.search(value):
         return None
     status = detect_http_status(value)
     if status in RECOVERABLE_HTTP_STATUSES:

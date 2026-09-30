@@ -23,7 +23,7 @@ class ThroughputScheduler:
         self.cwnd: float = 1.0
         self.ssthresh: float = 4.0
         self.max_concurrent: int = max(1, max_concurrent)
-        self.min_concurrent: int = max(1, min_concurrent)
+        self.min_concurrent: int = min(self.max_concurrent, max(1, min_concurrent))
         self.beast_mode: bool = beast_mode
         self.state: str = "idle"
         self.last_reason: str = ""
@@ -32,6 +32,8 @@ class ThroughputScheduler:
         self.pause_until: float = 0.0
         # throughput tracking
         self._samples: list[dict[str, Any]] = []
+        self._task_tokens: dict[str, int] = {}
+        self._sample_clock: float | None = None
         self._max_samples: int = 120
         self._prev_throughput: float = 0.0
         self._last_increase_at: float = 0.0
@@ -54,15 +56,19 @@ class ThroughputScheduler:
         Returns a summary dict with aggregate throughput info.
         """
         now = time.time()
+        sample_clock = time.monotonic()
+        counters = {str(t["task_id"]): max(0, int(t.get("tokens") or 0)) for t in running_tasks}
         total_tokens = sum(int(t.get("tokens") or 0) for t in running_tasks)
         running_count = sum(1 for t in running_tasks if t.get("status") == "running")
         sample = {"ts": now, "total_tokens": total_tokens, "running": running_count}
         with self._lock:
             # compute throughput delta since last sample
             if self._samples:
-                prev = self._samples[-1]
-                elapsed = max(0.001, now - prev["ts"])
-                token_delta = max(0, total_tokens - prev["total_tokens"])
+                elapsed = max(0.001, sample_clock - self._sample_clock)
+                # Compare the same tasks only: joins, exits and counter resets
+                # must not appear as changes in upstream throughput.
+                token_delta = sum(max(0, value - self._task_tokens[task_id])
+                                  for task_id, value in counters.items() if task_id in self._task_tokens)
                 throughput = token_delta / elapsed
                 sample["throughput_tokens_per_sec"] = throughput
                 self.current_throughput = throughput
@@ -70,6 +76,8 @@ class ThroughputScheduler:
                     self.peak_throughput = throughput
             else:
                 sample["throughput_tokens_per_sec"] = 0.0
+            self._task_tokens = counters
+            self._sample_clock = sample_clock
             self._samples.append(sample)
             if len(self._samples) > self._max_samples:
                 del self._samples[: len(self._samples) - self._max_samples]
@@ -189,6 +197,8 @@ class ThroughputScheduler:
 
     def set_beast_mode(self, enabled: bool) -> None:
         with self._lock:
+            if self.beast_mode == enabled:
+                return
             self.beast_mode = enabled
             if enabled:
                 self.cwnd = float(self.max_concurrent)
@@ -203,8 +213,15 @@ class ThroughputScheduler:
     def set_max_concurrent(self, value: int) -> None:
         with self._lock:
             self.max_concurrent = max(1, value)
+            self.min_concurrent = min(self.min_concurrent, self.max_concurrent)
+            self.cwnd = max(float(self.min_concurrent), min(self.cwnd, float(self.max_concurrent)))
             if self.beast_mode:
                 self.cwnd = float(self.max_concurrent)
+
+    def set_min_concurrent(self, value: int) -> None:
+        with self._lock:
+            self.min_concurrent = min(self.max_concurrent, max(1, value))
+            self.cwnd = max(float(self.min_concurrent), self.cwnd)
 
     def reset(self) -> None:
         with self._lock:
@@ -214,6 +231,8 @@ class ThroughputScheduler:
             self.peak_throughput = 0.0
             self.current_throughput = 0.0
             self._samples.clear()
+            self._task_tokens.clear()
+            self._sample_clock = None
             self.state = "idle"
             self.last_reason = ""
             self.started_total = 0

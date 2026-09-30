@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import subprocess
 import json
 import tempfile
 import urllib.request
@@ -386,7 +387,7 @@ def test_local_mac_worker_and_webui_chain() -> None:
                     'reasoning_effort': 'low',
                     'fast_mode': True,
                 })['task']
-                assert imported['prompt'] == '/resume'
+                assert imported['prompt'] == '/goal resume'
                 assert imported['metadata']['imported_local_task'] is True
                 assert imported['metadata']['resume_latest'] is True
                 assert Path(imported['metadata']['local_source_path']) == existing_local.resolve()
@@ -399,13 +400,14 @@ def test_local_mac_worker_and_webui_chain() -> None:
                 deadline = time.time() + 3
                 while time.time() < deadline:
                     imported = http_json(base, f"/api/tasks/{imported['id']}")['task']
-                    if imported['status'] in {'succeeded', 'failed'}:
+                    if imported['status'] in {'waiting_recovery', 'failed'}:
                         break
                     time.sleep(0.05)
-                assert imported['status'] == 'succeeded', imported
+                assert imported['status'] == 'waiting_recovery', imported
+                assert imported['metadata']['runtime']['continuation_count'] == 1
                 assert Path(worker.registry.tasks[imported['id']].workspace) == existing_local.resolve()
-                assert worker.registry.tasks[imported['id']].stdin_text == '/resume'
-                assert any(event['type'] == 'input' and event['message'] == '/resume' for event in imported['events'])
+                assert worker.registry.tasks[imported['id']].stdin_text == '/goal resume'
+                assert any(event['type'] == 'input' and event['message'] == '/goal resume' for event in imported['events'])
 
                 new_session_dir = desktop / 'new-local-session'
                 new_session_dir.mkdir()
@@ -679,6 +681,8 @@ def test_http_terminal_continue_uses_source_session() -> None:
                     break
                 time.sleep(0.05)
             assert source['status'] == 'succeeded'
+            source['session_id'] = '0199a213-81c0-7800-8aa1-bbab2a035a53'
+            server.control.store.patch_task(source['id'], session_id=source['session_id'])
             continued = http_json(base, f"/api/tasks/{source['id']}/continue", 'POST', {'prompt': 'next'})['task']
             assert continued['metadata']['continued_from_task_id'] == source['id']
             assert source['session_id'] in continued['metadata']['command']
@@ -739,7 +743,9 @@ def test_shared_session_policy_stall_applies_to_all_backends() -> None:
 
 
 def test_local_win_native_beast_recovery_chain() -> None:
-    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+    def win_python(code):
+        return subprocess.list2cmdline([sys.executable, '-c', code])
+    with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         workspace = root / 'workspace'
         workspace.mkdir()
@@ -765,7 +771,7 @@ def test_local_win_native_beast_recovery_chain() -> None:
             'title': 'win-success',
             'prompt': 'hello',
             'managed': False,
-            'command': "printf 'session_id=win-session\\nwin ok\\n'",
+            'command': win_python("print('session_id=win-session\\nwin ok')"),
             'workspace': {'project_dir': str(workspace)},
         })
         success = wait_for(store, success.id, {'succeeded', 'failed'}, timeout=3)
@@ -777,7 +783,7 @@ def test_local_win_native_beast_recovery_chain() -> None:
             'title': 'win-capacity',
             'prompt': 'hello',
             'managed': False,
-            'command': "printf 'model is temporarily at capacity\\n'; sleep 2",
+            'command': win_python("import time; print('model is temporarily at capacity', flush=True); time.sleep(2)"),
             'workspace': {'project_dir': str(workspace)},
         })
         capacity = wait_for(store, capacity.id, {'waiting_recovery', 'failed'}, timeout=3)
@@ -789,7 +795,7 @@ def test_local_win_native_beast_recovery_chain() -> None:
             'title': 'win-retry',
             'prompt': 'hello',
             'managed': False,
-            'command': f"if [ ! -f {marker} ]; then touch {marker}; exit 9; else printf 'session_id=win-recovered\\n'; fi",
+            'command': win_python(f"import sys; from pathlib import Path; p=Path({str(marker)!r}); exists=p.exists(); p.touch(); print('session_id=win-recovered') if exists else sys.exit(9)"),
             'workspace': {'project_dir': str(workspace)},
             'recover_delay_seconds': 0,
         })
@@ -808,7 +814,7 @@ def test_local_win_native_beast_recovery_chain() -> None:
             'title': 'win-stalled-process',
             'prompt': 'hello',
             'managed': False,
-            'command': 'sleep 10',
+            'command': win_python('import time; time.sleep(10)'),
             'workspace': {'project_dir': str(workspace)},
         })
         store.patch_task(stalled.id, metadata={'runtime': {'last_progress_at': 1}})
@@ -846,7 +852,7 @@ def test_local_win_native_beast_recovery_chain() -> None:
                 'title': 'webui-win-task',
                 'prompt': 'hello',
                 'managed': False,
-                'command': "printf 'session_id=webui-win\\n'",
+                'command': win_python("print('session_id=webui-win')"),
             })['task']
             deadline = time.time() + 3
             while time.time() < deadline:
@@ -1756,6 +1762,13 @@ def test_http_api_user_task_scope_and_patch() -> None:
                 assert exc.code == 403
             else:
                 raise AssertionError('client supplied admin role should not grant platform settings access')
+            for endpoint in ('/api/throughput/beast', '/api/throughput/config'):
+                try:
+                    req(endpoint, 'POST', {'enabled': True, 'throughput_max_concurrent': 99})
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 403
+                else:
+                    raise AssertionError('normal user must not change throughput settings')
             disabled = req('/api/settings', 'POST', {'users_enabled': False}, user='admin', role='admin')['settings']
             assert disabled['users_enabled'] is False
             unscoped = req('/api/tasks', user='dev-b')['tasks']
@@ -1850,7 +1863,7 @@ def test_http_api_platform_database_git_accounts_and_ops() -> None:
             team_workspace_task = req('/api/tasks', 'POST', {'title': 'team-workspace-task', 'prompt': 'hello', 'start_immediately': False}, user='dev-a', role='user')['task']
             assert f"{team_root}/dev-a/" in team_workspace_task['metadata']['workspace']['control_dir']
             browsed = req('/api/workspaces', user='dev-a', role='user')
-            assert browsed['root'] == str(Path(team_root) / 'dev-a')
+            assert Path(browsed['root']).resolve() == (Path(team_root) / 'dev-a').resolve()
             running = req('/api/tasks', 'POST', {'title': 'team-a-running', 'prompt': 'hello'}, user='dev-a', role='user')['task']
             assert running['status'] == 'running'
             try:

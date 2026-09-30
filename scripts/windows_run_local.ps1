@@ -3,11 +3,16 @@ param(
     [ValidateSet("local-win", "simulator")]
     [string]$Mode = "local-win",
     [string]$HostAddress = "127.0.0.1",
+    [ValidateRange(1, 65535)]
     [int]$Port = 18084,
+    [switch]$InstallTerminal,
     [switch]$Check
 )
 
 $ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 if (-not $IsWindows -and $env:OS -ne "Windows_NT") {
     throw "This helper is intended for Windows."
@@ -24,6 +29,13 @@ New-Item -ItemType Directory -Force -Path $WorkspaceDir | Out-Null
 if (-not (Get-Command $PythonBin -ErrorAction SilentlyContinue)) {
     throw "Python 3 is required. Install it from python.org or winget."
 }
+& $PythonBin -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"
+if ($LASTEXITCODE -ne 0) { throw "Python 3.11 or newer is required." }
+Set-Location $RootDir
+if ($InstallTerminal) {
+    & $PythonBin -m pip install -r (Join-Path $RootDir "requirements-windows.txt")
+    if ($LASTEXITCODE -ne 0) { throw "Windows terminal dependency installation failed." }
+}
 if ($Mode -eq "local-win" -and -not (Get-Command "codex" -ErrorAction SilentlyContinue)) {
     throw "Codex CLI is required. Install @openai/codex and run codex login."
 }
@@ -38,7 +50,7 @@ Write-Host "  isolation:  disabled (current Windows user permissions)"
 Write-Host "  recovery:   Beast mode"
 
 if ($Check) {
-    & $PythonBin -m py_compile (Join-Path $RootDir "app\server.py") (Join-Path $RootDir "app\runner.py") (Join-Path $RootDir "app\session_policy.py")
+    & $PythonBin -c "import app.server, app.runner; from app.terminal_runtime import windows_terminal_available; print('ConPTY available:', windows_terminal_available())"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     if (Get-Command "codex" -ErrorAction SilentlyContinue) { & codex --version }
     Write-Host "check ok"

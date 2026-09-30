@@ -25,6 +25,16 @@ class PlatformDatabase:
         with self._connect() as conn:
             conn.executescript(
                 """
+                create table if not exists workspace_projects (
+                    owner text not null, path text not null, name text not null,
+                    primary key(owner, path)
+                );
+                create table if not exists prompt_templates (
+                    id text primary key, owner text not null, title text not null,
+                    content text not null, project text not null, model text not null,
+                    effort text not null, favorite integer not null default 0,
+                    archived integer not null default 0, updated_at real not null
+                );
                 create table if not exists platform_users (
                     name text primary key,
                     role text not null,
@@ -90,6 +100,41 @@ class PlatformDatabase:
                 );
                 """
             )
+
+    def list_projects(self, owner):
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute('select path, name from workspace_projects where owner=? order by name', (owner,))]
+
+    def save_project(self, owner, path, name):
+        with self._connect() as conn:
+            conn.execute('insert into workspace_projects(owner,path,name) values(?,?,?) on conflict(owner,path) do update set name=excluded.name', (owner,path,name))
+        return {'path': path, 'name': name}
+
+    def list_prompts(self, owner: str) -> list[dict]:
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "select * from prompt_templates where owner=? and archived=0 order by favorite desc, updated_at desc", (owner,))]
+
+    def save_prompt(self, owner: str, data: dict, prompt_id: str = "") -> dict:
+        title, content = str(data.get("title") or "").strip(), str(data.get("content") or "").strip()
+        if not title or not content or len(title) > 200 or len(content) > 100000:
+            raise ValueError("提示词标题与内容必填，标题最多 200 字，内容最多 100000 字")
+        prompt_id = prompt_id or str(uuid4())
+        values = (title, content, str(data.get("project") or "")[:2048], str(data.get("model") or "")[:200],
+                  str(data.get("effort") or "high")[:20], int(bool(data.get("favorite"))), time.time(), prompt_id, owner)
+        with self._connect() as conn:
+            found = conn.execute("select owner from prompt_templates where id=?", (prompt_id,)).fetchone()
+            if found and found["owner"] != owner:
+                raise ValueError("无权修改此提示词")
+            if found:
+                conn.execute("update prompt_templates set title=?,content=?,project=?,model=?,effort=?,favorite=?,updated_at=? where id=? and owner=?", values)
+            else:
+                conn.execute("insert into prompt_templates(title,content,project,model,effort,favorite,updated_at,id,owner) values(?,?,?,?,?,?,?,?,?)", values)
+            return dict(conn.execute("select * from prompt_templates where id=?", (prompt_id,)).fetchone())
+
+    def archive_prompt(self, owner: str, prompt_id: str) -> bool:
+        with self._connect() as conn:
+            return bool(conn.execute("update prompt_templates set archived=1 where id=? and owner=?", (prompt_id, owner)).rowcount)
 
     def seed_users(self, users: list[dict[str, Any]]) -> None:
         if self.list_users():

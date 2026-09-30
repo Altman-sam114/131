@@ -69,5 +69,8 @@ class MacWorkerClient:
     def inspect(self, task_id: str, after: int = 0) -> dict[str, Any]:
         return self._request("GET", f"/v1/tasks/{quote(task_id, safe='')}?after={max(0, after)}")
 
+    def terminal(self, task_id: str, cursor=0, epoch="") -> dict:
+        return self._request("GET", f"/v1/tasks/{quote(task_id, safe='')}/terminal?cursor={max(0, cursor)}&epoch={quote(epoch, safe='')}")
+
     def stop(self, task_id: str) -> dict[str, Any]:
         return self._request("POST", f"/v1/tasks/{quote(task_id, safe='')}/stop", {})

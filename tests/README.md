@@ -1,111 +1,68 @@
-# 测试建议
+# 验证与回归
 
-本目录记录基础版本的手工验证路径。当前项目没有应用源码，因此测试重点是 manifests 的静态校验、RBAC 权限和 Pod 运行行为。
-
-## 1. 静态校验
+后端使用 Python 标准库，无需安装 Python 第三方包。
 
 ```bash
-kubectl apply --dry-run=client -f k8s/namespace.yaml
-kubectl apply --dry-run=client -f k8s/rbac.yaml
-kubectl apply --dry-run=client -f k8s/runner-template.yaml
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 tests/smoke.py
+node --check web/app.js
 ```
 
-预期结果：
+`test_regressions.py` 覆盖窗口保留、并发边界、吞吐计数变化、Docker 进展、定时日志写入、快照隔离、设置原子合并和静态目录边界。
 
-- 三个 manifest 都能通过客户端校验。
-- `runner-template.yaml` 中的 Pod 模板能被 Kubernetes API 解析。
+`smoke.py` 包含 29 项集成验证：simulator、mock Mac Worker、原生测试进程、会话恢复、Kubernetes fake runner、HTTP API、用户权限、Git 引用、统计与审计。不要求真实 Kubernetes 集群或真实 Codex API。原生测试只执行测试用命令。
 
-## 2. 本地集群冒烟测试
+## 浏览器验证与截图
 
-使用 kind：
+先启动隔离预览：
 
 ```bash
-kind create cluster --name codex-tasks
-kubectl apply -f k8s/namespace.yaml
-kubectl apply -f k8s/rbac.yaml
-TASK_ID=smoke-001
-sed \
-  -e "s/replace-with-task-id/${TASK_ID}/g" \
-  -e "s/replace-with-task-prompt/echo smoke test/g" \
-  k8s/runner-template.yaml | kubectl apply -f -
-kubectl get pods -n codex-tasks -l codex.openai.com/task-id=smoke-001
-kubectl logs -n codex-tasks -l codex.openai.com/task-id=smoke-001 --tail=100
+python3 scripts/preview_console.py
 ```
 
-使用 minikube 时，将创建集群步骤替换为：
+在已安装 Playwright 且具备 Chrome 的 Node 环境中运行：
 
 ```bash
-minikube start -p codex-tasks
-kubectl config use-context codex-tasks
+node tests/ui_smoke.cjs
 ```
 
-预期结果：
+若 Playwright 不在项目依赖目录，使用 `NODE_PATH` 指向已有包目录。无需把它加入应用的生产依赖。测试会拒绝非 simulator、启用了自动恢复或非预览临时工作区的服务。
 
-- Pod 被创建到 `codex-tasks` Namespace。
-- Pod 使用 `codex-runner` ServiceAccount。
-- 可以按 `codex.openai.com/task-id` 标签查询日志。
+覆盖六个页面、浅深主题、移动端布局、搜索与异常筛选、日志、停止确认、接口失败后恢复、创建/编辑/启动/删除。截图写入 `reports/ui/`。测试要求预览的六条初始演示任务未被手工修改；需要时重新启动预览。
 
-## 3. RBAC 验证
+真实 CLI、容器与集群的长期运行、上游拥塞和控制平面崩溃恢复需要单独的集成环境，未由这些 mock 测试证明。
+
+## 项目与会话工作台
+
+`test_workbench.py` 通过独立 HTTP 服务、模拟器和本机 Python 测试进程验证项目归属、会话分组、并发继续、移动/归档/软删除/恢复、模型与提示词编辑、预约/截止时间、目标恢复和重试上限。429 用例创建临时的假 Codex 可执行文件，检查精确会话 ID、`/goal edit` 和 `/goal resume` 的传递，**不调用真实 Codex API**。
+
+交互验收使用 `python3 scripts/preview_workbench.py`，页面的所有任务都在 simulator 中执行。已通过浏览器检查倒计时自动启动、日历预约/取消、限时停止、待办编辑、模板保存、目标编辑、模型选择、会话管理和 390px 窄屏交互；具体结果见 `reports/workbench-v5-2026-09-19.md`。
+
+## 会话框架
+
+`test_session_framework.py` 增加容量快照协议边界、本机准入并发、取消、事件游标、保留字节上限及事件呈现测试。新会话窗口的浏览器测试同样只运行在隔离预览：
 
 ```bash
-kubectl auth can-i create pods \
-  -n codex-tasks \
-  --as=system:serviceaccount:codex-tasks:codex-runner
-
-kubectl auth can-i get pods/log \
-  -n codex-tasks \
-  --as=system:serviceaccount:codex-tasks:codex-runner
-
-kubectl auth can-i create deployments \
-  -n codex-tasks \
-  --as=system:serviceaccount:codex-tasks:codex-runner
+node --check web/session-console.js
+node tests/session_ui.cjs
 ```
 
-预期结果：
+实现与后续适配边界参见 `reports/session-framework-2026-09-19.md`。
 
-- `create pods` 返回 `yes`。
-- `get pods/log` 返回 `yes`。
-- `create deployments` 返回 `no`，说明权限没有扩大到工作负载控制器。
+## v3 项目工作空间与真实终端
 
-## 4. 网络环境验证
-
-如需验证代理环境变量：
+`test_terminal_workspace.py` 使用本机测试子进程验证 POSIX PTY、原始管道输出、字节游标与内存边界，并测试 SQLite 提示词归属和持久化，不调用模型服务。
 
 ```bash
-kubectl create secret generic codex-network-proxy \
-  -n codex-tasks \
-  --from-literal=http_proxy=http://proxy.example.com:8080 \
-  --from-literal=https_proxy=http://proxy.example.com:8080
+CONSOLE_PREVIEW_PORT=18087 python3 scripts/preview_console.py
+CONSOLE_TEST_URL=http://127.0.0.1:18087 node tests/workspace_ui.cjs
+CONSOLE_TEST_URL=http://127.0.0.1:18087 node tests/ui_smoke.cjs
 ```
 
-然后提交任务并检查容器环境：
+两个浏览器用例应顺序运行，避免同时修改同一份 fixture。新的预览还包含一个实际 PTY 演示进程，仅输出确定性的测试画面。截图及适用边界见 `reports/ui-terminal-workspace-v3.md`。
 
-```bash
-kubectl exec -n codex-tasks "$(kubectl get pod -n codex-tasks -l codex.openai.com/task-id=smoke-001 -o jsonpath='{.items[0].metadata.name}')" -- env | grep -E 'CODEX_NETWORK_MODE|HTTP_PROXY|HTTPS_PROXY|NO_PROXY'
-```
+### Codex App 历史与存储
 
-预期结果：
+`python3 -m unittest tests.test_codex_history tests.test_workbench -v`
 
-- `CODEX_NETWORK_MODE=restricted`。
-- 配置 Secret 后存在 `HTTP_PROXY` 和 `HTTPS_PROXY`。
-- `NO_PROXY` 包含 Kubernetes 集群内域名。
-
-## 5. 清理
-
-```bash
-kubectl delete pod -n codex-tasks -l codex.openai.com/task-id=smoke-001
-kubectl delete -f k8s/rbac.yaml
-kubectl delete -f k8s/namespace.yaml
-```
-
-kind 清理：
-
-```bash
-kind delete cluster --name codex-tasks
-```
-
-minikube 清理：
-
-```bash
-minikube delete -p codex-tasks
-```
+新增测试使用临时 SQLite/JSONL 验证只读同步、主/子任务过滤、幂等与独立整理层、旧字段兼容、倒序分页、重复事件过滤、文件路径/游标约束、大行与残缺行；HTTP 覆盖管理员权限、索引更新版本、历史与执行队列隔离。存储测试覆盖符号链接、活动项目、Git 跟踪文件保护、目录变化和过期/已消费的清理计划。`trash` 在测试中替换为记录调用的桩，不删除真实项目文件。

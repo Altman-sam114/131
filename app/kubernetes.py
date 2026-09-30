@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import re
 import shlex
+from .platform_compat import command_argv, join_command
 import subprocess
 from typing import Any
 
@@ -89,17 +91,17 @@ def add_secret_env(container: dict[str, Any], env_name: str, secret_name: str, k
     env.append({"name": env_name, "valueFrom": {"secretKeyRef": {"name": secret_name, "key": key}}})
 
 
-def recovery_command(command: str, session_id: str | None = None) -> str:
+def recovery_command(command: str, session_id: str | None = None, *, windows: bool = False) -> str:
     stripped = command.strip()
     try:
-        argv = shlex.split(stripped)
+        argv = command_argv(stripped, windows=windows)
     except ValueError:
         return stripped
-    if argv[:2] != ["codex", "exec"]:
+    if len(argv) < 2 or argv[1] != "exec" or (ntpath.basename(argv[0]).lower() if windows else argv[0]) not in ({"codex", "codex.exe", "codex.cmd", "codex.ps1"} if windows else {"codex"}):
         return stripped
 
     resume = [
-        "codex",
+        argv[0],
         "exec",
         "resume",
         "--dangerously-bypass-approvals-and-sandbox",
@@ -109,6 +111,8 @@ def recovery_command(command: str, session_id: str | None = None) -> str:
     index = 0
     while index < len(args):
         arg = args[index]
+        if arg == "--json":
+            resume.append(arg)
         if arg in {"-m", "--model"} and index + 1 < len(args):
             resume.extend(["--model", args[index + 1]])
             index += 2
@@ -127,7 +131,7 @@ def recovery_command(command: str, session_id: str | None = None) -> str:
         resume.extend([session_id, "-"])
     else:
         resume.extend(["--last", "-"])
-    return shlex.join(resume)
+    return join_command(resume, windows=windows)
 
 
 def _string_map(value: Any) -> dict[str, str]:

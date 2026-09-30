@@ -67,7 +67,7 @@ class Settings:
     workspace_host_root: Path | None = field(default_factory=lambda: Path(os.environ["CODEX_WORKSPACE_HOST_ROOT"]) if os.environ.get("CODEX_WORKSPACE_HOST_ROOT") else None)
     local_folder_roots: list[Path] = field(default_factory=lambda: parse_paths(os.environ.get("CODEX_LOCAL_FOLDER_ROOTS", str(Path.home() / "Desktop"))))
     api_probe_interval_seconds: int = field(default_factory=lambda: int(os.environ.get("CODEX_API_PROBE_INTERVAL_SECONDS", "300")))
-    api_probe_model: str = field(default_factory=lambda: os.environ.get("CODEX_API_PROBE_MODEL", "gpt-5.5"))
+    api_probe_model: str = field(default_factory=lambda: os.environ.get("CODEX_API_PROBE_MODEL", "gpt-5.6-luna"))
     auto_restart_enabled: bool = field(default_factory=lambda: parse_bool(os.environ.get("CODEX_AUTO_RESTART_ENABLED", "true"), True))
     max_restart_attempts: int = field(default_factory=lambda: int(os.environ.get("CODEX_MAX_RESTART_ATTEMPTS", "0")))
     docker_mode_enabled: bool = field(default_factory=lambda: parse_bool(os.environ.get("CODEX_DOCKER_MODE_ENABLED", "true"), True))

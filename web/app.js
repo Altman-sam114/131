@@ -1,3 +1,10 @@
+function readStoredUser() {
+  try {
+    const user = JSON.parse(localStorage.getItem('codexUser') || 'null');
+    return user && typeof user.name === 'string' && typeof user.role === 'string' ? user : null;
+  } catch { return null; }
+}
+
 const state = {
   config: null,
   settings: null,
@@ -11,14 +18,15 @@ const state = {
   metrics: null,
   auditRows: [],
   auditContext: { type: 'platform', taskId: null },
-  currentUser: JSON.parse(localStorage.getItem('codexUser') || 'null') || { name: 'admin', role: 'admin', group: 'platform' },
+  currentUser: readStoredUser() || { name: 'admin', role: 'admin', group: 'platform' },
   userTab: localStorage.getItem('codexUserTab') || 'members',
   settingsTab: localStorage.getItem('codexSettingsTab') || 'base',
   monitorProblemOnly: localStorage.getItem('codexMonitorProblemOnly') === 'true',
   settingsDirty: false,
-  refreshing: false,
   terminalTaskId: null,
   terminalTimer: null,
+  terminalRefreshing: false,
+  monitorQuery: '',
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -83,7 +91,8 @@ function headers(extra = {}) {
 }
 
 async function api(path, options = {}) {
-  const res = await fetch(path, { ...options, headers: headers(options.headers || {}) });
+  const signal = options.signal || (!options.method || options.method === 'GET' ? AbortSignal.timeout(20000) : undefined);
+  const res = await fetch(path, { ...options, signal, headers: headers(options.headers || {}) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
@@ -150,14 +159,32 @@ function escapeHtml(value) {
 
 function setView(name, options = {}) {
   $$('.view').forEach((view) => view.classList.toggle('active', view.id === `view-${name}`));
-  $$('[data-view]').forEach((btn) => btn.classList.toggle('active', btn.dataset.view === name));
-  if (name === 'stats') refreshStats();
+  $$('[data-view]').forEach((btn) => {
+    const active = btn.dataset.view === name;
+    btn.classList.toggle('active', active);
+    if (active) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  });
+  $('#current-page').textContent = { monitor: '运行总览', tasks: '任务', storage: '存储空间', 'local-import': '导入本地任务', stats: '统计分析', audit: '审计记录', users: '成员与权限', settings: '平台设置' }[name] || '运行总览';
+  if (name === 'monitor') { renderMonitorTable(); renderMonitorInsights(); }
+  if (name === 'tasks') { renderTaskOwnerFilter(); renderTaskTable(); }
+  if (name === 'stats') refreshStats().catch((err) => showDetail('统计刷新失败', err.message));
   if (name === 'audit' && !options.skipAuditRefresh) {
     renderAuditIndex();
     refreshPlatformAudit().catch((err) => showDetail('审计刷新失败', err.message));
   }
-  if (name === 'users') refreshPlatformPanels();
+  if (name === 'users') refreshPlatformPanels().catch((err) => showDetail('管理数据刷新失败', err.message));
   if (name === 'settings') setSettingsTab(state.settingsTab);
+  document.body.dataset.page = name;
+  document.body.classList.remove('show-workspace-nav');
+  $('#workspace-menu-toggle').setAttribute('aria-expanded','false');
+  $('#workspace-nav-backdrop').hidden=true;
+  if(['users','settings'].includes(name))$('#workspace-management').open=true;
+  history.replaceState(null,'','#'+name);
+  window.scrollTo(0,0);
+  document.dispatchEvent(new CustomEvent('fleet:view', {detail:name}));
+  const extraTitles = {projects:'项目与会话', prompts:'提示词库', terminal:'CLI 实时查看器', automations:'自动任务'};
+  if (extraTitles[name]) $('#current-page').textContent = extraTitles[name];
 }
 
 function setUserTab(name) {
@@ -261,9 +288,11 @@ async function loadConfig() {
   renderSelectUsers();
   await refreshGitAccounts().catch(() => {});
   renderGitAccountSelects();
-  $('#cluster-meta').textContent = `mode=${cfg.mode} · namespace=${cfg.namespace} · user=${state.currentUser.name}/${state.currentUser.role}`;
+  $('#cluster-meta').textContent = `${cfg.mode === 'simulator' ? '模拟环境 · 数据不代表真实上游负载' : cfg.mode} · ${cfg.namespace}`;
+  $('#workspace-mode').textContent = cfg.mode === 'simulator' ? '模拟环境' : cfg.mode.toUpperCase();
   $('#command-input').value = state.settings.default_command || cfg.default_command;
   $('#task-model').value = state.settings.default_model || '5.5';
+  $('#task-custom-model').closest('label').hidden = $('#task-model').value !== 'custom';
   $('#task-reasoning').value = state.settings.default_reasoning_effort || 'high';
   $('#task-fast-mode').checked = Boolean(state.settings.default_fast_mode);
   $('#task-auto-create').checked = Boolean(state.settings.auto_create_project_dir ?? true);
@@ -445,11 +474,11 @@ async function refreshMetrics() {
   const data = await api('/api/metrics');
   state.metrics = data;
   const sched = data.recovery_scheduler || {};
-  $('#scheduler-pill').textContent = `${sched.state || 'idle'} · cwnd ${(Number(sched.cwnd || 1)).toFixed(1)} · started ${sched.started_total || 0}`;
+  $('#scheduler-pill').textContent = `恢复窗口 ${Number(sched.cwnd || 1).toFixed(1)} · ${sched.state || 'idle'}`;
   const auth = data.auth_probe || {};
   const healthPill = $('#monitor-health-pill');
   if (healthPill) {
-    healthPill.textContent = `${auth.ok ? 'api ok' : 'api check'} · ${auth.http_status || '-'}`;
+    healthPill.textContent = `${auth.http_status ? `API ${auth.http_status}` : auth.ok ? '配置已检测 · API 未探测' : 'API 待检查'}`;
     healthPill.className = `scheduler-pill ${auth.ok ? 'ok' : 'warn'}`;
   }
   renderKpis(data);
@@ -462,14 +491,20 @@ function renderKpis(data) {
   const speed = data.task_speed || {};
   const rootFree = disk.root && !disk.root.error ? `${Math.round((disk.root.free_ratio || 0) * 100)}%` : '-';
   const cards = [
-    ['运行中', data.running || 0, 'active sessions'],
-    ['等待恢复', data.waiting_recovery || 0, 'scheduler queue'],
-    ['完成速率', `${speed.completion_rate_per_min || 0}/min`, 'last 5m'],
-    ['吞吐累计', `${fmtBytes(data.traffic_rx_bytes)} / ${fmtBytes(data.traffic_tx_bytes)}`, 'rx / tx'],
-    ['平均耗时', fmtDuration(speed.avg_completed_duration_seconds), `${speed.completed_sample_size || 0} samples`],
-    ['根盘空闲', rootFree, 'disk free'],
+    ['正在执行', data.running || 0, '当前运行中的任务', 'accent'],
+    ['等待恢复', data.waiting_recovery || 0, '需要关注的恢复队列', 'warning'],
+    ['已完成', data.status_counts?.succeeded || 0, `近 5 分钟 ${speed.completion_rate_per_min || 0} 个 / 分钟`, 'success'],
+    ['任务总数', data.total_tasks || state.tasks.length || 0, `根盘可用空间 ${rootFree}`, 'neutral'],
   ];
-  $('#kpi-grid').innerHTML = cards.map(([k, v, s]) => `<div class="kpi"><span>${k}</span><strong>${v}</strong><small>${s}</small></div>`).join('');
+  $('#kpi-grid').innerHTML = renderKpiCards(cards);
+}
+
+function renderKpiCards(cards) {
+  const tones = ['accent', 'warning', 'success', 'cyan', 'violet', 'neutral'];
+  return cards.map(([label, value, detail, requestedTone], index) => {
+    const tone = requestedTone || tones[index % tones.length];
+    return `<div class="kpi tone-${escapeHtml(tone)}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong><small>${escapeHtml(detail)}</small></div>`;
+  }).join('');
 }
 
 function renderAlerts(data) {
@@ -495,14 +530,14 @@ function renderAlerts(data) {
 }
 
 async function refreshTasks() {
+  const user = state.currentUser.name;
   const data = await api('/api/tasks?limit=500');
+  if (user !== state.currentUser.name) return;
   state.tasks = data.tasks || [];
-  $('#summary').textContent = `${state.tasks.length} tasks`;
-  renderTaskOwnerFilter();
-  renderMonitorTable();
-  renderTaskTable();
-  renderMonitorInsights();
-  renderAuditIndex();
+  $('#summary').textContent = `${state.tasks.length} 个任务`;
+  if ($('#view-monitor').classList.contains('active')) { renderMonitorTable(); renderMonitorInsights(); }
+  if ($('#view-tasks').classList.contains('active')) { renderTaskOwnerFilter(); renderTaskTable(); }
+  if ($('#view-audit').classList.contains('active')) renderAuditIndex();
 }
 
 function statusBadge(status) { return `<span class="status ${escapeHtml(status)}">${escapeHtml(STATUS_LABELS[status] || status)}</span>`; }
@@ -591,7 +626,7 @@ function renderMonitorInsights() {
     acc.rx += Number(rt.traffic_rx_bytes || 0);
     acc.tx += Number(rt.traffic_tx_bytes || 0);
     return acc;
-  }, { rx: Number(data.traffic_rx_bytes || 0), tx: Number(data.traffic_tx_bytes || 0) });
+  }, { rx: 0, tx: 0 });
   const cards = [
     ['API', auth.ok ? '可用' : '需检查', `${auth.provider || 'provider'} · ${auth.http_status || '-'}`, auth.ok ? 'ok' : 'warn'],
     ['调度窗口', Number(sched.cwnd || 0).toFixed(1), `ssthresh ${Number(sched.ssthresh || 0).toFixed(1)} · max ${sched.max_window || '-'}`, sched.state === 'no_api' ? 'critical' : 'accent'],
@@ -610,16 +645,16 @@ function renderMonitorTable() {
   const problemToggle = $('#monitor-problem-only');
   if (problemToggle) problemToggle.checked = state.monitorProblemOnly;
   const monitorTasks = state.tasks
-    .filter((task) => !state.monitorProblemOnly || isProblemTask(task))
+    .filter((task) => (!state.monitorProblemOnly || isProblemTask(task)) && `${task.title} ${task.prompt} ${task.id}`.toLowerCase().includes(state.monitorQuery))
     .sort((a, b) => monitorSeverity(b) - monitorSeverity(a) || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
   const grid = $('#monitor-grid');
   if (!grid) return;
   if (!monitorTasks.length) {
-    const emptyText = state.monitorProblemOnly ? '暂无异常任务' : '暂无任务运行中';
-    grid.innerHTML = `<div class="tv-empty">${emptyText}</div>`;
+    const filtered = state.monitorProblemOnly || state.monitorQuery;
+    grid.innerHTML = `<div class="tv-empty"><strong>${filtered ? '没有匹配的任务' : '开始你的第一个任务'}</strong><p>${filtered ? '调整搜索关键词或关闭异常筛选。' : '将目标写成任务，执行进展将在这里展示。'}</p>${filtered ? '' : '<button class="primary" data-create-task type="button">＋ 创建任务</button>'}</div>`;
     return;
   }
-  grid.innerHTML = monitorTasks.map((task) => {
+  const markup = monitorTasks.map((task) => {
     const rt = runtime(task);
     const git = gitAccount(task);
     const busy = busyTasks.has(task.id);
@@ -631,15 +666,15 @@ function renderMonitorTable() {
     const traffic = `${fmtBytes(rt.traffic_rx_bytes || 0)} / ${fmtBytes(rt.traffic_tx_bytes || 0)}`;
     const modelName = (task.metadata || {}).model_name || (task.metadata || {}).model || '-';
     const httpDisplay = task.last_http_status ? `<span class="tv-metric-value ${task.last_http_status >= 400 ? 'red' : ''}">${task.last_http_status}</span>` : '<span class="tv-metric-value">-</span>';
-    const scanline = task.status === 'running' ? '<div class="tv-scanline"></div>' : '';
+
     return `<div class="tv-card ${cardClass}" data-id="${task.id}">
       <div class="tv-screen">
-        ${scanline}
         <div class="tv-header">
           <div class="tv-status-dot ${task.status}"></div>
           <span class="tv-title" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
           ${statusBadge(task.status)}
         </div>
+        <p class="tv-prompt" title="${escapeHtml(task.prompt)}">${escapeHtml(task.prompt)}</p>
         <div class="tv-metrics">
           <div class="tv-metric"><span class="tv-metric-label">tokens</span><span class="tv-metric-value ${tokens > 0 ? 'accent' : ''}">${fmtCompact(tokens)}</span></div>
           <div class="tv-metric"><span class="tv-metric-label">rx/tx</span><span class="tv-metric-value">${traffic}</span></div>
@@ -650,23 +685,34 @@ function renderMonitorTable() {
       <div class="tv-footer">
         <span class="tv-footer-meta">${escapeHtml(owner(task).name)} · ${fmtTime(task.updated_at)}</span>
         <div class="tv-actions">
+          ${canStartTask(task) ? `<button data-action="start" data-id="${task.id}" class="ok" ${busy ? 'disabled' : ''}>${task.status === 'waiting_recovery' ? '恢复' : '启动'}</button>` : ''}
           <button data-action="stop" data-id="${task.id}" ${busy || !canStopTask(task) ? 'disabled' : ''} title="${actionTitle(task, 'stop')}">${stopLabel}</button>
           <button data-action="delete" data-id="${task.id}" class="danger" ${busy || !canDeleteTask(task) ? 'disabled' : ''} title="${actionTitle(task, 'delete')}">删除</button>
+          <button data-action="terminal" data-id="${task.id}" class="terminal-launch">❯_ 查看 CLI</button>
           <button data-action="logs" data-id="${task.id}" ${busy ? 'disabled' : ''}>日志</button>
         </div>
       </div>
     </div>`;
   }).join('');
-  grid.querySelectorAll('[data-action]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const action = btn.dataset.action;
-      const id = btn.dataset.id;
-      if (action === 'stop') stopTask(id);
-      else if (action === 'delete') deleteTask(id);
-      else if (action === 'logs') showLogs(id);
-    });
+  // Keep unchanged cards (and focused controls) in place across polling cycles.
+  const template = document.createElement('template');
+  template.innerHTML = markup;
+  const existing = new Map(Array.from(grid.children).map((card) => [card.dataset.id, card]));
+  const active = document.activeElement;
+  const focusedId = active?.dataset.id;
+  const focusedAction = active?.dataset.action;
+  const restoreFocus = grid.contains(active);
+  const next = Array.from(template.content.children).map((card) => {
+    const old = existing.get(card.dataset.id);
+    return old && old.outerHTML === card.outerHTML ? old : card;
   });
+  next.forEach((card, index) => { if (grid.children[index] !== card) grid.insertBefore(card, grid.children[index] || null); });
+  const keep = new Set(next);
+  Array.from(grid.children).forEach((card) => { if (!keep.has(card)) card.remove(); });
+  if (restoreFocus && !grid.contains(active)) {
+    Array.from(grid.querySelectorAll('[data-action]')).find((button) => button.dataset.id === focusedId && button.dataset.action === focusedAction)?.focus({ preventScroll: true });
+  }
+
 }
 
 function fmtCompact(n) {
@@ -785,14 +831,22 @@ function renderTaskTable() {
     const startLabel = actionLabel(task, 'start');
     const stopLabel = actionLabel(task, 'stop');
     const traffic = `${fmtBytes(rt.traffic_rx_bytes)} / ${fmtBytes(rt.traffic_tx_bytes)}`;
-    return `<tr data-id="${task.id}" class="${busy ? 'row-busy' : ''}"><td>${statusBadge(task.status)}</td><td><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(task.id)}</small></td><td>${escapeHtml(owner(task).name)}<small>${escapeHtml(owner(task).group || 'default')}</small></td><td>${gitText}</td><td title="${escapeHtml(ws.project_dir || '')}">${escapeHtml(ws.project_dir || '-')}<small>${traffic}</small></td><td>${fmtTime(task.updated_at)}</td><td class="row-actions">${actionButton(startLabel, 'start', busy || !canStartTask(task), actionTitle(task, 'start'))}${actionButton(stopLabel, 'stop', busy || !canStopTask(task), actionTitle(task, 'stop'))}${actionButton('编辑', 'edit', busy || !canEditTask(task), actionTitle(task, 'edit'))}${actionButton('删除', 'delete danger', busy || !canDeleteTask(task), actionTitle(task, 'delete'))}</td></tr>`;
+    const projectPath = ws.project_dir || '-';
+    const projectName = projectPath.split(/[\\/]/).filter(Boolean).slice(-2).join('/') || projectPath;
+    return `<tr data-id="${task.id}" class="${busy ? 'row-busy' : ''}">
+      <td>${statusBadge(task.status)}</td>
+      <td class="task-main"><strong>${escapeHtml(task.title)}</strong><small class="task-path" title="${escapeHtml(projectPath)}">${escapeHtml(projectName)}</small><small title="${escapeHtml(task.id)}">${escapeHtml(task.id.slice(0, 8))} · ${traffic}</small></td>
+      <td>${escapeHtml(owner(task).name)}<small>${escapeHtml(owner(task).group || 'default')}</small>${git.id ? `<small>${gitText}</small>` : ''}</td>
+      <td>${fmtTime(task.updated_at)}</td>
+      <td><div class="row-actions">${actionButton(startLabel, 'start', busy || !canStartTask(task), actionTitle(task, 'start'))}${actionButton(stopLabel, 'stop', busy || !canStopTask(task), actionTitle(task, 'stop'))}${actionButton('编辑', 'edit', busy || !canEditTask(task), actionTitle(task, 'edit'))}${actionButton('❯_ CLI', 'terminal-launch', busy, '查看实时终端')}${actionButton('日志', 'logs', busy, '查看任务日志')}${actionButton('审计', 'audit', busy, '查看任务审计')}${actionButton('删除', 'delete danger', busy || !canDeleteTask(task), actionTitle(task, 'delete'))}</div></td>
+    </tr>`;
   }).join('');
-  $('#task-table').innerHTML = `<thead><tr><th>状态</th><th>任务</th><th>用户</th><th>Git</th><th>路径 / 网络</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows || '<tr><td colspan="7" class="empty-cell">没有匹配任务</td></tr>'}</tbody>`;
+  $('#task-table').innerHTML = `<thead><tr><th>状态</th><th>任务 / 工作目录</th><th>用户</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows || '<tr><td colspan="5" class="empty-cell">没有匹配任务</td></tr>'}</tbody>`;
   bindRowActions($('#task-table'));
 }
 
 function taskByRow(button) {
-  const id = button.closest('tr')?.dataset.id;
+  const id = button.closest('[data-id]')?.dataset.id;
   return state.tasks.find((task) => task.id === id);
 }
 
@@ -859,6 +913,7 @@ function bindRowActions(root) {
   root.querySelectorAll('button.start').forEach((button) => button.onclick = () => runTaskAction(button, 'start'));
   root.querySelectorAll('button.stop').forEach((button) => button.onclick = () => runTaskAction(button, 'stop'));
   root.querySelectorAll('button.delete').forEach((button) => button.onclick = () => deleteTask(button));
+  root.querySelectorAll('button.terminal-launch').forEach((button) => button.onclick = () => terminalViewer.open(taskByRow(button)));
   root.querySelectorAll('button.logs').forEach((button) => button.onclick = () => showLogs(taskByRow(button)));
   root.querySelectorAll('button.audit').forEach((button) => button.onclick = () => showTaskAudit(taskByRow(button)));
   root.querySelectorAll('button.edit').forEach((button) => button.onclick = () => openEdit(taskByRow(button)));
@@ -933,37 +988,11 @@ async function deleteTask(button) {
 
 async function showLogs(task) {
   task = taskFromActionTarget(task);
-  if (!task) return;
-  state.terminalTaskId = task.id;
-  $('#terminal-title').textContent = task.title || '任务终端';
-  $('#terminal-prompt').value = '';
-  $('#terminal-dialog').showModal();
-  await refreshTerminal();
-  clearInterval(state.terminalTimer);
-  state.terminalTimer = setInterval(() => refreshTerminal().catch(() => {}), 1000);
-}
-
-function terminalEventLine(event) {
-  const type = String(event.type || 'log');
-  const marker = type === 'input' ? '>' : type === 'error' || event.level === 'error' ? '!' : ' ';
-  return `${marker} ${event.message || ''}`;
+  if (task) sessionConsole.open(task);
 }
 
 async function refreshTerminal() {
-  const taskId = state.terminalTaskId;
-  if (!taskId || !$('#terminal-dialog').open) return;
-  const [taskData, logData] = await Promise.all([
-    api(`/api/tasks/${taskId}`),
-    api(`/api/tasks/${taskId}/logs?limit=1000`),
-  ]);
-  const task = taskData.task;
-  const output = $('#terminal-output');
-  const wasAtBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 40;
-  output.textContent = (logData.events || []).map(terminalEventLine).join('\n') || '等待输出...';
-  if (wasAtBottom) output.scrollTop = output.scrollHeight;
-  $('#terminal-status').textContent = `${STATUS_LABELS[task.status] || task.status} · ${task.session_id || 'no session'}`;
-  const submit = $('#terminal-continue-form button[type="submit"]');
-  submit.disabled = !task.session_id || !['succeeded', 'failed', 'canceled'].includes(task.status);
+  return sessionConsole.refresh();
 }
 
 async function continueTerminalTask(event) {
@@ -975,7 +1004,7 @@ async function continueTerminalTask(event) {
   setBusy(submit, true);
   try {
     const result = await api(`/api/tasks/${taskId}/continue`, { method: 'POST', body: JSON.stringify({ prompt }) });
-    state.terminalTaskId = result.task.id;
+    sessionConsole.open(result.task);
     $('#terminal-title').textContent = result.task.title;
     $('#terminal-prompt').value = '';
     await refreshAfterMutation('继续任务');
@@ -1218,6 +1247,19 @@ function renderWorkspacePreview() {
   root.innerHTML = `<span>工作区预估</span><strong>${escapeHtml(pathLabel)}</strong><small>${escapeHtml(selectedUser.name)} / ${escapeHtml(selectedUser.group || 'default')} · ${groupRoot ? 'group root' : 'user isolated root'} · ${autoCreate ? 'auto create' : 'manual only'}</small>`;
 }
 
+function openTaskComposer() {
+  const option = $('#task-terminal-mode option[value="pty"]');
+  const win = state.config?.mode === 'local-win';
+  option.disabled = win && !state.config?.windows_terminal_available;
+  option.textContent = win ? (option.disabled ? '原生终端（需安装 pywinpty）' : 'Windows ConPTY 原生终端') : '原生 PTY 终端';
+  if (option.disabled && $('#task-terminal-mode').value === 'pty') {
+    $('#task-terminal-mode').value = '';
+    $('#task-terminal-mode').dispatchEvent(new Event('change'));
+  }
+  setView('tasks');
+  if (!$('#task-create-dialog').open) $('#task-create-dialog').showModal();
+}
+
 async function submitTaskForm(event, startImmediately = false) {
   event.preventDefault();
   const form = $('#task-form');
@@ -1237,6 +1279,7 @@ async function submitTaskForm(event, startImmediately = false) {
     title: fd.get('title'),
     prompt: fd.get('prompt'),
     command: fd.get('command'),
+    terminal_mode: fd.get('terminal_mode') === 'pty',
     model: effectiveModel,
     reasoning_effort: fd.get('reasoning_effort') || 'high',
     fast_mode: fd.get('fast_mode') === 'on',
@@ -1256,6 +1299,7 @@ async function submitTaskForm(event, startImmediately = false) {
     }
     await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
     form.reset();
+    $('#task-create-dialog').close();
     await loadConfig();
   } catch (err) {
     showDetail('创建失败', err.message);
@@ -1310,14 +1354,14 @@ function renderStatsCards(data) {
   const speed = summary.task_speed || {};
   const series = data.series || [];
   const cards = [
-    ['状态', data.enabled ? '已启用' : '默认关闭', data.data_quality || 'stats'],
-    ['完成速率', `${speed.completion_rate_per_min || 0}/min`, 'last 5m'],
-    ['平均耗时', fmtDuration(speed.avg_completed_duration_seconds), `${speed.completed_sample_size || 0} samples`],
-    ['运行耗时', fmtDuration(speed.avg_running_duration_seconds), `${speed.running_sample_size || 0} running`],
-    ['实时吞吐', `${fmtBytes((series.at(-1) || {}).throughput_bytes_per_sec || 0)}/s`, 'latest'],
-    ['磁盘写入', `${fmtBytes(diskIo.write_bytes_per_sec || 0)}/s`, `${fmtBytes(diskIo.write_bytes || 0)} total`],
+    ['状态', data.enabled ? '已启用' : '默认关闭', data.data_quality || 'stats', data.enabled ? 'success' : 'neutral'],
+    ['完成速率', `${speed.completion_rate_per_min || 0}/min`, 'last 5m', 'green'],
+    ['平均耗时', fmtDuration(speed.avg_completed_duration_seconds), `${speed.completed_sample_size || 0} samples`, 'violet'],
+    ['运行耗时', fmtDuration(speed.avg_running_duration_seconds), `${speed.running_sample_size || 0} running`, 'amber'],
+    ['实时吞吐', `${fmtBytes((series.at(-1) || {}).throughput_bytes_per_sec || 0)}/s`, 'latest', 'blue'],
+    ['磁盘写入', `${fmtBytes(diskIo.write_bytes_per_sec || 0)}/s`, `${fmtBytes(diskIo.write_bytes || 0)} total`, 'rose'],
   ];
-  $('#stats-summary').innerHTML = cards.map(([k, v, s]) => `<div class="kpi"><span>${k}</span><strong>${v}</strong><small>${s}</small></div>`).join('');
+  $('#stats-summary').innerHTML = renderKpiCards(cards);
 }
 
 function drawStats(data) {
@@ -1328,17 +1372,17 @@ function drawStats(data) {
     return;
   }
   const lines = [
-    { key: 'throughput_bytes_per_sec', label: '吞吐', color: '#2563eb', format: (v) => `${fmtBytes(v)}/s`, fill: true },
-    { key: 'traffic_rx_bytes_per_sec', label: 'RX', color: '#0f766e', format: (v) => `${fmtBytes(v)}/s` },
-    { key: 'traffic_tx_bytes_per_sec', label: 'TX', color: '#38bdf8', format: (v) => `${fmtBytes(v)}/s` },
-    { key: 'ssd_write_bytes_per_sec', label: '磁盘写入', color: '#e11d48', format: (v) => `${fmtBytes(v)}/s`, dash: '6 5' },
+    { key: 'throughput_bytes_per_sec', label: '吞吐', color: '#3b82f6', format: (v) => `${fmtBytes(v)}/s`, fill: true },
+    { key: 'traffic_rx_bytes_per_sec', label: 'RX', color: '#10b981', format: (v) => `${fmtBytes(v)}/s` },
+    { key: 'traffic_tx_bytes_per_sec', label: 'TX', color: '#06b6d4', format: (v) => `${fmtBytes(v)}/s` },
+    { key: 'ssd_write_bytes_per_sec', label: '磁盘写入', color: '#f43f5e', format: (v) => `${fmtBytes(v)}/s`, dash: '7 5' },
   ];
   const latest = series.at(-1) || {};
   $('#stats-chart-pills').innerHTML = lines.map((line) => {
     const value = Number(latest[line.key] || 0);
-    return `<span class="chart-pill"><i style="background:${line.color}"></i>${escapeHtml(line.label)} <strong>${escapeHtml(line.format(value))}</strong></span>`;
+    return `<span class="chart-pill"><i style="background:${line.color};color:${line.color}"></i>${escapeHtml(line.label)} <strong>${escapeHtml(line.format(value))}</strong></span>`;
   }).join('');
-  renderInteractiveChart('#stats-chart', series, lines, { width: 900, height: 260, title: '实时流量 / 网络 / 磁盘', yLabel: 'B/s', showShare: false, footerExtra: data.data_quality || '' });
+  renderInteractiveChart('#stats-chart', series, lines, { width: 960, height: 320, top: 18, bottom: 32, yFormat: (v) => `${fmtBytes(v)}/s`, footerExtra: data.data_quality || '' });
 }
 
 function table(headers, rows) {
@@ -1385,15 +1429,31 @@ function compactValue(value) {
   return String(Math.round(n * 10) / 10);
 }
 
-function placeTooltip(tooltip, x, y) {
+function placeTooltip(tooltip, svg, svgX, clientY) {
+  const container = tooltip.parentElement;
+  const svgRect = svg.getBoundingClientRect();
+  const containerRect = container.getBoundingClientRect();
+  const box = svg.viewBox.baseVal;
+  const viewWidth = box && box.width ? box.width : svgRect.width;
+  const matrix = svg.getScreenCTM();
+  let renderedX;
+  if (matrix) {
+    const point = svg.createSVGPoint();
+    point.x = svgX;
+    point.y = 0;
+    renderedX = point.matrixTransform(matrix).x - containerRect.left;
+  } else {
+    renderedX = svgRect.left - containerRect.left + (svgX / Math.max(viewWidth, 1)) * svgRect.width;
+  }
+  const renderedY = clientY - containerRect.top;
+  const tooltipRect = tooltip.getBoundingClientRect();
   const margin = 12;
-  tooltip.style.left = `${x + 14}px`;
-  tooltip.style.top = `${y + 14}px`;
-  const rect = tooltip.getBoundingClientRect();
-  const nextLeft = Math.min(window.innerWidth - rect.width - margin, Math.max(margin, x + 14));
-  const nextTop = Math.min(window.innerHeight - rect.height - margin, Math.max(margin, y + 14));
-  tooltip.style.left = `${nextLeft}px`;
-  tooltip.style.top = `${nextTop}px`;
+  const rightSide = renderedX + 16;
+  const leftSide = renderedX - tooltipRect.width - 16;
+  const left = rightSide + tooltipRect.width <= container.clientWidth - margin ? rightSide : Math.max(margin, leftSide);
+  const top = Math.min(container.clientHeight - tooltipRect.height - margin, Math.max(margin, renderedY - tooltipRect.height / 2));
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
 }
 
 function clearChartBindings(svg) {
@@ -1401,7 +1461,7 @@ function clearChartBindings(svg) {
     svg._chartAbort.abort();
     svg._chartAbort = null;
   }
-  const tooltip = $('#chart-tooltip');
+  const tooltip = svg?.closest('.stats-chart-shell, .stat-card')?.querySelector('.chart-tooltip');
   if (tooltip) tooltip.classList.remove('show');
 }
 
@@ -1423,6 +1483,14 @@ function chartPoint(series, idx, key, maxValue, dims) {
 
 function svgPointer(svg, event) {
   const rect = svg.getBoundingClientRect();
+  const matrix = svg.getScreenCTM();
+  if (matrix) {
+    const point = svg.createSVGPoint();
+    point.x = event.clientX;
+    point.y = event.clientY;
+    const local = point.matrixTransform(matrix.inverse());
+    return { x: local.x, y: local.y };
+  }
   const box = svg.viewBox.baseVal;
   const width = box && box.width ? box.width : rect.width;
   const height = box && box.height ? box.height : rect.height;
@@ -1442,9 +1510,10 @@ function chartSmoothPath(points, tension = 0.28) {
     const previous = points[index - 1] || current;
     const after = points[index + 2] || next;
     const cp1x = current.x + (next.x - previous.x) * tension;
-    const cp1y = current.y + (next.y - previous.y) * tension;
+    const low = Math.min(current.y, next.y), high = Math.max(current.y, next.y);
+    const cp1y = Math.max(low, Math.min(high, current.y + (next.y - previous.y) * tension));
     const cp2x = next.x - (after.x - current.x) * tension;
-    const cp2y = next.y - (after.y - current.y) * tension;
+    const cp2y = Math.max(low, Math.min(high, next.y - (after.y - current.y) * tension));
     parts.push(`C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${next.x.toFixed(1)} ${next.y.toFixed(1)}`);
   }
   return parts.join(' ');
@@ -1468,7 +1537,7 @@ function renderInteractiveChart(selector, series, lines, options = {}) {
     renderEmptyChart(selector, '暂无统计采样');
     return;
   }
-  const palette = ['#2563eb', '#0f766e', '#f59e0b', '#e11d48', '#7c3aed'];
+  const palette = ['#3b82f6', '#10b981', '#f59e0b', '#f43f5e', '#8b5cf6'];
   const maxValue = Math.max(1, ...cleanSeries.flatMap((p) => lines.map((line) => Number(p[line.key] || 0))));
   const plotWidth = width - dims.left - dims.right;
   const plotHeight = height - dims.top - dims.bottom;
@@ -1480,47 +1549,43 @@ function renderInteractiveChart(selector, series, lines, options = {}) {
   const yTicks = [0, .25, .5, .75, 1].map((ratio) => {
     const y = height - dims.bottom - ratio * plotHeight;
     const value = maxValue * ratio;
-    return `<line x1="${dims.left}" y1="${y.toFixed(1)}" x2="${width - dims.right}" y2="${y.toFixed(1)}" class="chart-grid"></line><text x="${dims.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" class="chart-axis">${compactValue(value)}</text>`;
+    const label = options.yFormat ? options.yFormat(value) : compactValue(value);
+    return `<line x1="${dims.left}" y1="${y.toFixed(1)}" x2="${width - dims.right}" y2="${y.toFixed(1)}" class="chart-grid"></line><text x="${dims.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" class="chart-axis">${escapeHtml(label)}</text>`;
   }).join('');
   const xTickIndexes = [...new Set([0, Math.floor((cleanSeries.length - 1) / 2), cleanSeries.length - 1])];
   const xTicks = xTickIndexes.map((idx) => {
     const point = chartPoint(cleanSeries, idx, lines[0].key, maxValue, dims);
-    return `<line x1="${point.x.toFixed(1)}" y1="${dims.top}" x2="${point.x.toFixed(1)}" y2="${height - dims.bottom}" class="chart-grid chart-grid-vertical"></line><text x="${point.x.toFixed(1)}" y="${height - 8}" text-anchor="${idx === 0 ? 'start' : idx === cleanSeries.length - 1 ? 'end' : 'middle'}" class="chart-axis">${escapeHtml(shortChartTime(cleanSeries[idx].ts))}</text>`;
+    return `<text x="${point.x.toFixed(1)}" y="${height - 8}" text-anchor="${idx === 0 ? 'start' : idx === cleanSeries.length - 1 ? 'end' : 'middle'}" class="chart-axis">${escapeHtml(shortChartTime(cleanSeries[idx].ts))}</text>`;
   }).join('');
   const lineMarkup = lines.map((line, index) => {
     const color = line.color || palette[index % palette.length];
     const pointList = cleanSeries.map((_, idx) => chartPoint(cleanSeries, idx, line.key, maxValue, dims));
     const first = pointList[0];
     const last = pointList.at(-1);
-    const path = chartSmoothPath(pointList, line.tension ?? .18);
+    const path = chartSmoothPath(pointList, line.tension ?? .32);
     const area = line.fill ? `<path d="${path} L ${last.x.toFixed(1)} ${(height - dims.bottom).toFixed(1)} L ${first.x.toFixed(1)} ${(height - dims.bottom).toFixed(1)} Z" class="chart-area" fill="url(#chart-fill-${safeId}-${index})"></path>` : '';
-    const dots = cleanSeries.map((_, idx) => {
-      const point = chartPoint(cleanSeries, idx, line.key, maxValue, dims);
-      const sparse = width <= 500 && cleanSeries.length > 24 && idx % 3 !== 0;
-      return `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="${width > 500 ? 3 : 2.5}" fill="${color}" class="chart-dot${sparse ? ' sparse' : ''}"></circle>`;
-    }).join('');
-    return `${area}<path d="${path}" class="chart-series" style="stroke:${color};stroke-dasharray:${line.dash || 'none'}"></path>${dots}`;
+    return `${area}<path d="${path}" class="chart-series" style="stroke:${color};stroke-dasharray:${line.dash || 'none'}"></path>${pointList.length === 1 ? `<circle cx="${last.x}" cy="${last.y}" r="3" fill="${color}"></circle>` : ''}`;
   }).join('');
-  const legend = lines.map((line, index) => {
+  const legend = options.showLegend ? lines.map((line, index) => {
     const color = line.color || palette[index % palette.length];
     const latest = cleanSeries.at(-1) || {};
     const format = line.format || ((v) => compactValue(v));
     return `<g transform="translate(${dims.left + index * (width > 500 ? 138 : 102)},${width > 500 ? 20 : 17})"><circle cx="0" cy="0" r="4" fill="${color}"></circle><text x="9" y="4" class="chart-label">${escapeHtml(line.label)}</text><text x="9" y="19" class="chart-axis">${escapeHtml(format(Number(latest[line.key] || 0)))}</text></g>`;
-  }).join('');
+  }).join('') : '';
   const hitWidth = Math.max(12, plotWidth / Math.max(cleanSeries.length, 1));
   const title = options.title ? `<text x="${width - dims.right}" y="${width > 500 ? 22 : 18}" text-anchor="end" class="chart-title">${escapeHtml(options.title)}</text>` : '';
   const hoverDots = lines.map((line, index) => `<circle class="chart-hover-dot" data-key="${escapeHtml(line.key)}" r="${width > 500 ? 5 : 4}" fill="${line.color || palette[index % palette.length]}"></circle>`).join('');
-  svg.innerHTML = `${defs}<rect x="0" y="0" width="${width}" height="${height}" class="chart-bg"></rect><rect x="${dims.left}" y="${dims.top}" width="${plotWidth}" height="${plotHeight}" class="chart-plot"></rect>${title}<g>${yTicks}${xTicks}</g>${lineMarkup}${legend}<rect class="chart-x-band" x="${dims.left}" y="${dims.top}" width="${hitWidth.toFixed(1)}" height="${plotHeight}"></rect><line class="chart-hover-line" x1="${dims.left}" y1="${dims.top}" x2="${dims.left}" y2="${height - dims.bottom}"></line><text class="chart-crosshair-label" x="${dims.left}" y="${height - dims.bottom + 18}" text-anchor="middle"></text>${hoverDots}<rect class="chart-hit-surface" x="${dims.left}" y="${dims.top}" width="${plotWidth}" height="${plotHeight}" fill="transparent"></rect>`;
+  svg.innerHTML = `${defs}<rect x="0" y="0" width="${width}" height="${height}" class="chart-bg"></rect><rect x="${dims.left}" y="${dims.top}" width="${plotWidth}" height="${plotHeight}" class="chart-plot"></rect>${title}<g>${yTicks}${xTicks}</g>${lineMarkup}${legend}<rect class="chart-x-band" fill="#6366f1" fill-opacity="0.07" x="${dims.left}" y="${dims.top}" width="${hitWidth.toFixed(1)}" height="${plotHeight}"></rect><line class="chart-hover-line" x1="${dims.left}" y1="${dims.top}" x2="${dims.left}" y2="${height - dims.bottom}"></line><text class="chart-crosshair-label" x="${dims.left}" y="${height - dims.bottom + 18}" text-anchor="middle"></text>${hoverDots}<rect class="chart-hit-surface" x="${dims.left}" y="${dims.top}" width="${plotWidth}" height="${plotHeight}" fill="transparent"></rect>`;
   bindChartTooltip(svg, cleanSeries, lines, dims, maxValue, { showShare: Boolean(options.showShare), hitWidth, footerExtra: options.footerExtra || '' });
 }
 
-function ensureChartTooltip() {
-  let tooltip = $('#chart-tooltip');
+function ensureChartTooltip(svg) {
+  const container = svg.closest('.stats-chart-shell, .stat-card') || svg.parentElement;
+  let tooltip = container.querySelector('.chart-tooltip');
   if (!tooltip) {
     tooltip = document.createElement('div');
-    tooltip.id = 'chart-tooltip';
     tooltip.className = 'chart-tooltip';
-    document.body.appendChild(tooltip);
+    container.appendChild(tooltip);
   }
   return tooltip;
 }
@@ -1529,7 +1594,7 @@ function bindChartTooltip(svg, series, lines, dims, maxValue, options = {}) {
   clearChartBindings(svg);
   const controller = new AbortController();
   svg._chartAbort = controller;
-  const tooltip = ensureChartTooltip();
+  const tooltip = ensureChartTooltip(svg);
   const hoverLine = svg.querySelector('.chart-hover-line');
   const hoverBand = svg.querySelector('.chart-x-band');
   const hoverLabel = svg.querySelector('.chart-crosshair-label');
@@ -1580,19 +1645,20 @@ function bindChartTooltip(svg, series, lines, dims, maxValue, options = {}) {
       const value = Number(sample[line.key] || 0);
       const format = line.format || ((v) => compactValue(v));
       const share = options.showShare && total > 0 ? ` · ${((Math.max(0, value) / total) * 100).toFixed(1)}%` : '';
-      return `<div><span style="background:${line.color || '#2563eb'}"></span><strong>${escapeHtml(line.label)}</strong><em>${escapeHtml(format(value))}${share}</em></div>`;
+      return `<div><span style="background:${line.color || '#3b82f6'}"></span><strong>${escapeHtml(line.label)}</strong><em>${escapeHtml(format(value))}${share}</em></div>`;
     }).join('');
     const footer = [`采样点 ${idx + 1} / ${series.length}`, options.footerExtra].filter(Boolean).join(' · ');
     tooltip.innerHTML = `<header>${escapeHtml(fmtChartTime(sample.ts))}</header>${rows}<footer>${escapeHtml(footer)}</footer>`;
     tooltip.classList.add('show');
-    placeTooltip(tooltip, event.clientX, event.clientY);
+    placeTooltip(tooltip, svg, x, event.clientY);
   };
+  hide();
   svg.addEventListener('pointermove', showAt, { signal: controller.signal });
   svg.addEventListener('pointerleave', hide, { signal: controller.signal });
 }
 
 function renderMiniChart(selector, series, lines) {
-  renderInteractiveChart(selector, series, lines, { width: 420, height: 150 });
+  renderInteractiveChart(selector, series, lines, { width: 420, height: 150, top: 18, bottom: 25, left: 44 });
 }
 
 function polarPoint(cx, cy, radius, angle) {
@@ -1632,12 +1698,12 @@ function renderStatusDistribution(data) {
     return;
   }
   const colors = {
-    running: '#2563eb',
+    running: '#3b82f6',
     waiting_recovery: '#f59e0b',
-    pending: '#7c3aed',
-    queued: '#38bdf8',
-    succeeded: '#0f766e',
-    failed: '#e11d48',
+    pending: '#8b5cf6',
+    queued: '#06b6d4',
+    succeeded: '#10b981',
+    failed: '#f43f5e',
     canceled: '#64748b',
   };
   const sortedEntries = entries.sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
@@ -1669,7 +1735,7 @@ function renderStatusDistribution(data) {
       return `<div class="status-detail-row" data-status="${escapeHtml(status)}"><span><i style="background:${color}"></i>${escapeHtml(STATUS_LABELS[status] || status)}</span><strong>${fmt.format(count)}</strong><em>${pct.toFixed(1)}%</em><b style="--bar:${pct.toFixed(2)}%;--bar-color:${color}"></b></div>`;
     }).join('');
   }
-  const tooltip = ensureChartTooltip();
+  const tooltip = ensureChartTooltip(svg);
   const controller = new AbortController();
   svg._chartAbort = controller;
   svg.querySelectorAll('.donut-slice').forEach((slice) => {
@@ -1684,7 +1750,10 @@ function renderStatusDistribution(data) {
       tooltip.innerHTML = `<header>任务状态</header><div><span style="background:${color}"></span><strong>${escapeHtml(STATUS_LABELS[status] || status)}</strong><em>${fmt.format(count)} · ${pct}%</em></div>`;
       tooltip.classList.add('show');
       const rect = slice.getBoundingClientRect();
-      placeTooltip(tooltip, event.clientX || rect.left + rect.width / 2, event.clientY || rect.top + rect.height / 2);
+      const clientX = event.clientX || rect.left + rect.width / 2;
+      const clientY = event.clientY || rect.top + rect.height / 2;
+      const pointer = svgPointer(svg, { clientX, clientY });
+      placeTooltip(tooltip, svg, pointer.x, clientY);
     };
     slice.addEventListener('pointermove', showSlice, { signal: controller.signal });
     slice.addEventListener('focus', showSlice, { signal: controller.signal });
@@ -1703,10 +1772,10 @@ function renderStatsTables(data) {
   $('#task-speed-value').textContent = `${latest.task_completion_rate_per_min || 0}/min`;
   $('#network-value').textContent = `RX ${fmtBytes(latest.traffic_rx_bytes_per_sec || 0)}/s · TX ${fmtBytes(latest.traffic_tx_bytes_per_sec || 0)}/s`;
   $('#disk-value').textContent = `${fmtBytes(diskIo.write_bytes_per_sec || latest.ssd_write_bytes_per_sec || 0)}/s`;
-  renderMiniChart('#throughput-chart', series, [{ key: 'throughput_bytes_per_sec', label: '吞吐', color: '#2563eb', format: (v) => `${fmtBytes(v)}/s`, fill: true }]);
-  renderMiniChart('#task-speed-chart', series, [{ key: 'task_completion_rate_per_min', label: '完成/min', color: '#7c3aed', format: (v) => `${Number(v || 0).toFixed(2)}/min` }, { key: 'avg_running_duration_seconds', label: '运行秒', color: '#f59e0b', format: (v) => fmtDuration(v) }]);
-  renderMiniChart('#network-chart', series, [{ key: 'traffic_rx_bytes_per_sec', label: 'RX', color: '#0f766e', format: (v) => `${fmtBytes(v)}/s` }, { key: 'traffic_tx_bytes_per_sec', label: 'TX', color: '#38bdf8', format: (v) => `${fmtBytes(v)}/s` }]);
-  renderMiniChart('#disk-chart', series, [{ key: 'ssd_write_bytes_per_sec', label: '写入', color: '#e11d48', format: (v) => `${fmtBytes(v)}/s` }, { key: 'ssd_read_bytes_per_sec', label: '读取', color: '#f97316', format: (v) => `${fmtBytes(v)}/s` }]);
+  renderMiniChart('#throughput-chart', series, [{ key: 'throughput_bytes_per_sec', label: '吞吐', color: '#3b82f6', format: (v) => `${fmtBytes(v)}/s`, fill: true }]);
+  renderMiniChart('#task-speed-chart', series, [{ key: 'task_completion_rate_per_min', label: '完成/min', color: '#8b5cf6', format: (v) => `${Number(v || 0).toFixed(2)}/min`, fill: true }]);
+  renderMiniChart('#network-chart', series, [{ key: 'traffic_rx_bytes_per_sec', label: 'RX', color: '#10b981', format: (v) => `${fmtBytes(v)}/s`, fill: true }, { key: 'traffic_tx_bytes_per_sec', label: 'TX', color: '#06b6d4', format: (v) => `${fmtBytes(v)}/s` }]);
+  renderMiniChart('#disk-chart', series, [{ key: 'ssd_write_bytes_per_sec', label: '写入', color: '#f43f5e', format: (v) => `${fmtBytes(v)}/s`, fill: true }, { key: 'ssd_read_bytes_per_sec', label: '读取', color: '#f97316', format: (v) => `${fmtBytes(v)}/s` }]);
   renderStatusDistribution(data);
 }
 
@@ -2275,7 +2344,7 @@ function addLocalImportPaths(paths) {
 }
 
 function localModelOptions(selected) {
-  const models = ['gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', '5.5', '5.4', '5.4mini'];
+  const models = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', '5.5', '5.4', '5.4mini'];
   return models.map((model) => `<option value="${model}"${model === selected ? ' selected' : ''}>${model}</option>`).join('');
 }
 
@@ -2298,7 +2367,7 @@ function renderLocalImportItems() {
       <div class="local-import-config">
         <div class="local-session-mode" role="group" aria-label="${escapeHtml(name)} 会话方式"><button type="button" data-local-mode="latest" class="${item.mode === 'latest' ? 'active' : ''}"${locked ? ' disabled' : ''}>恢复最近会话</button><button type="button" data-local-mode="new" class="${item.mode === 'new' ? 'active' : ''}"${locked ? ' disabled' : ''}>新建会话</button></div>
         <label>模型<select data-local-field="model"${locked ? ' disabled' : ''}>${localModelOptions(item.model)}</select></label>
-        <label>推理强度<select data-local-field="reasoning"${locked ? ' disabled' : ''}><option value="low"${item.reasoning === 'low' ? ' selected' : ''}>low</option><option value="medium"${item.reasoning === 'medium' ? ' selected' : ''}>medium</option><option value="high"${item.reasoning === 'high' ? ' selected' : ''}>high</option><option value="xhigh"${item.reasoning === 'xhigh' ? ' selected' : ''}>xhigh</option></select></label>
+        <label>推理强度<select data-local-field="reasoning"${locked ? ' disabled' : ''}><option value="low"${item.reasoning === 'low' ? ' selected' : ''}>low</option><option value="medium"${item.reasoning === 'medium' ? ' selected' : ''}>medium</option><option value="high"${item.reasoning === 'high' ? ' selected' : ''}>high</option><option value="xhigh"${item.reasoning === 'xhigh' ? ' selected' : ''}>xhigh</option><option value="max"${item.reasoning === 'max' ? ' selected' : ''}>Max</option><option value="ultra"${item.reasoning === 'ultra' ? ' selected' : ''}>Ultra</option></select></label>
         <label class="local-import-fast"><input type="checkbox" data-local-field="fast"${item.fast ? ' checked' : ''}${locked ? ' disabled' : ''}> Fast</label>
       </div>
       <label class="local-import-prompt"${item.mode === 'new' ? '' : ' hidden'}>新会话提示词<textarea data-local-field="prompt" placeholder="输入要在此目录执行的新任务"${locked ? ' disabled' : ''}>${escapeHtml(item.prompt)}</textarea></label>
@@ -2351,30 +2420,83 @@ async function startLocalImportBatch(items) {
 
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
-async function refreshAll(force = false) {
-  if (state.refreshing) {
-    if (!force) return;
-    while (state.refreshing) await delay(50);
+let refreshPromise = null;
+let refreshRequested = false;
+function refreshAll(force = false) {
+  if (refreshPromise) {
+    if (force === true) refreshRequested = true;
+    return refreshPromise;
   }
-  state.refreshing = true;
-  try {
-    await refreshMetrics();
-    await refreshTasks();
-    await refreshMacWorker().catch(() => {});
-    if ($('#view-stats').classList.contains('active')) await refreshStats();
-    if ($('#view-audit').classList.contains('active')) await refreshAuditContext();
-    if ($('#view-users').classList.contains('active')) await refreshPlatformPanels();
-  } finally {
-    state.refreshing = false;
+  refreshPromise = (async () => {
+    do {
+      refreshRequested = false;
+      // Settle both reads before retrying, so a failed endpoint cannot overlap polls.
+      const results = await Promise.allSettled([refreshMetrics(), refreshTasks(), refreshMacWorker()]);
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed) throw failed.reason;
+      if ($('#view-stats').classList.contains('active')) await refreshStats();
+      if ($('#view-audit').classList.contains('active')) await refreshAuditContext();
+      if ($('#view-users').classList.contains('active')) await refreshPlatformPanels();
+      $('#connection-status').textContent = `已同步 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+      $('#connection-status').classList.remove('error');
+      $('#connection-banner').hidden = true;
+      document.dispatchEvent(new CustomEvent('fleet:sync'));
+    } while (refreshRequested);
+  })().catch((err) => {
+    $('#connection-status').textContent = '连接异常';
+    $('#connection-status').classList.add('error');
+    $('#connection-banner').textContent = `刷新失败，当前显示的是最近一次数据。${err.message}；将自动重试。`;
+    $('#connection-banner').hidden = false;
+    throw err;
+  }).finally(() => { refreshPromise = null; });
+  return refreshPromise;
+}
+
+let pollTimer;
+let pollFailures = 0;
+let pollRunning = false;
+async function poll() {
+  if (pollRunning) return;
+  clearTimeout(pollTimer);
+  if (document.hidden) return;
+  pollRunning = true;
+  try { await refreshAll(); pollFailures = 0; }
+  catch { pollFailures = Math.min(3, pollFailures + 1); }
+  finally {
+    pollRunning = false;
+    pollTimer = setTimeout(poll, Math.min(30000, 5000 * 2 ** pollFailures));
   }
 }
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(pollTimer);
+  if (!document.hidden && state.config) poll();
+});
+$('#monitor-search').addEventListener('input', (event) => {
+  state.monitorQuery = event.target.value.trim().toLowerCase();
+  renderMonitorTable();
+});
+$('#monitor-grid').addEventListener('click', async (event) => {
+  if (event.target.closest('[data-create-task]')) { openTaskComposer(); return; }
+  const button = event.target.closest('[data-action]');
+  if (!button || button.disabled) return;
+  try {
+    if (button.dataset.action === 'terminal') { terminalViewer.open(taskByRow(button)); return; }
+    if (button.dataset.action === 'logs') await showLogs(taskByRow(button));
+    else if (button.dataset.action === 'delete') await deleteTask(button);
+    else await runTaskAction(button, button.dataset.action);
+  } catch (err) { showDetail('操作失败', err.message); }
+});
 
 $('#active-user').addEventListener('change', async (event) => {
   const user = state.users.find((item) => item.name === event.target.value) || state.currentUser;
   saveUser(user);
+  sessionConsole.reset();
+  $('#prompt-editor').close();
   await loadConfig();
   await refreshAll();
 });
+$('#task-create-button')?.addEventListener('click', openTaskComposer);
+$$('button[data-view="tasks"]').filter(button => !button.closest('.tabs')).forEach(button => button.addEventListener('click', openTaskComposer));
 $('#task-form').addEventListener('submit', (event) => submitTaskForm(event, false));
 $('#create-and-start').addEventListener('click', (event) => submitTaskForm(event, true));
 $('#task-owner').addEventListener('change', renderWorkspacePreview);
@@ -2406,6 +2528,7 @@ $('#font-decrease')?.addEventListener('click', () => changeFontSize(-1));
 $('#task-model').addEventListener('change', () => {
   const sel = $('#task-model');
   const custom = $('#task-custom-model');
+  custom.closest('label').hidden = sel.value !== 'custom';
   if (sel.value === 'custom') {
     custom.style.display = '';
     custom.required = true;
@@ -2644,7 +2767,7 @@ $('#workspace-use-current').onclick = async () => {
   $('#workspace-dialog').close();
 };
 $('#stats-window').onchange = refreshStats;
-$('#refresh-btn').addEventListener('click', refreshAll);
+$('#refresh-btn').addEventListener('click', () => refreshAll(true).catch(() => {}));
 $('#task-search').addEventListener('input', (event) => {
   taskFilters.query = event.target.value || '';
   renderTaskTable();
@@ -2680,7 +2803,9 @@ $('#monitor-problem-only').addEventListener('change', (event) => {
   localStorage.setItem('codexMonitorProblemOnly', String(state.monitorProblemOnly));
   renderMonitorTable();
 });
-$$('[data-view]').forEach((btn) => { btn.onclick = () => setView(btn.dataset.view); });
+$$('[data-view]').forEach((btn) => { btn.onclick = () => setView(btn.dataset.view); if(!btn.title)btn.title=btn.textContent.trim(); });
+$('#workspace-menu-toggle').onclick=()=>{const open=document.body.classList.toggle('show-workspace-nav');$('#workspace-menu-toggle').setAttribute('aria-expanded',String(open));$('#workspace-nav-backdrop').hidden=!open;};
+$('#workspace-nav-backdrop').onclick=()=>{document.body.classList.remove('show-workspace-nav');$('#workspace-menu-toggle').setAttribute('aria-expanded','false');$('#workspace-nav-backdrop').hidden=true;};
 $$('[data-user-tab-target]').forEach((btn) => {
   btn.onclick = () => setUserTab(btn.dataset.userTabTarget);
   btn.addEventListener('keydown', (event) => {
@@ -2714,5 +2839,19 @@ $$('[data-settings-tab]').forEach((btn) => {
   });
 });
 
-loadConfig().then(() => { setSettingsTab(state.settingsTab); return refreshAll(); }).catch((err) => showDetail('初始化失败', err.message));
-setInterval(refreshAll, 5000);
+window.addEventListener('hashchange',()=>{const page=location.hash.slice(1);if(document.getElementById('view-'+page)&&page!==document.body.dataset.page)setView(page);});
+
+async function initialize() {
+  try {
+    await loadConfig();
+    setSettingsTab(state.settingsTab);
+    const requested=location.hash.slice(1);
+    setView(document.getElementById('view-'+requested)?requested:'tasks');
+    await poll();
+  } catch (err) {
+    $('#connection-banner').hidden = false;
+    $('#connection-banner').textContent = `初始化失败：${err.message}，5 秒后重试。`;
+    pollTimer = setTimeout(initialize, 5000);
+  }
+}
+initialize();

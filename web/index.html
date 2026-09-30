@@ -3,113 +3,161 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Codex Enterprise Control</title>
+  <title>Codex Fleet · 工作空间</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/vendor/xterm/xterm.css">
+  <link rel="stylesheet" href="/workspace.css">
+  <link rel="stylesheet" href="/workbench.css">
+  <link rel="stylesheet" href="/automations.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark">CX</span>
-      <div>
-        <h1>Codex Enterprise Control</h1>
-        <p id="cluster-meta">loading</p>
-      </div>
-    </div>
+  <a class="skip-link" href="#main-content">跳转到主要内容</a>
+  <aside class="sidebar">
+    <a class="brand" href="#monitor" aria-label="Codex Fleet 运行总览">
+      <span class="brand-mark">c<span>↗</span></span>
+      <div><h1>Codex Fleet</h1><span class="brand-kicker">任务控制中心</span></div>
+    </a>
+    <div class="workspace-label"><span class="workspace-avatar">W</span><div><strong>我的工作空间</strong><small id="workspace-mode">CONTROL PLANE</small></div></div>
+    <span class="nav-label">工作空间</span>
     <nav class="tabs" aria-label="主导航">
-      <button class="active" data-view="monitor" type="button">监控台</button>
-      <button data-view="tasks" type="button">新建任务</button>
-      <button id="local-import-nav" data-view="local-import" type="button" hidden>读取本地任务</button>
-      <button data-view="stats" type="button">统计</button>
-      <button data-view="audit" type="button">审计</button>
-      <button data-view="users" type="button">用户</button>
-      <button data-view="settings" type="button">设置</button>
+      <button class="active" data-view="monitor" type="button"><span aria-hidden="true">◫</span>总览</button>
+      <button data-view="terminal" type="button" title="CLI 查看器"><span aria-hidden="true">⌘</span>CLI</button>
+      <button data-view="prompts" type="button"><span aria-hidden="true">✦</span>提示词</button>
+      <button data-view="tasks" type="button" title="任务工作台"><span aria-hidden="true">▤</span>任务</button>
+      <button id="automation-nav" data-view="automations" type="button" title="定时自动任务"><span aria-hidden="true">◷</span>自动任务</button>
+      <button id="storage-nav" data-view="storage" type="button" title="存储空间"><span aria-hidden="true">▰</span>存储</button>
+      <button id="local-import-nav" data-view="local-import" type="button" hidden><span aria-hidden="true">↙</span>导入</button>
+      <button data-view="stats" type="button"><span aria-hidden="true">▥</span>统计</button>
+      <button data-view="audit" type="button"><span aria-hidden="true">◎</span>审计</button>
+      <details id="workspace-management" class="nav-management"><summary title="管理" aria-label="管理"><span aria-hidden="true">⚙</span><span class="nav-management-label">管理</span></summary><button data-view="users" type="button" title="成员与权限"><span aria-hidden="true">♧</span>成员</button><button data-view="settings" type="button" title="平台设置"><span aria-hidden="true">⚙</span>设置</button></details>
     </nav>
+    <div class="sidebar-footer"><span class="status-dot"></span><div><strong>你的任务，一处掌握</strong><small>观察 · 调度 · 追踪</small></div></div>
+  </aside>
+  <button id="workspace-nav-backdrop" aria-label="关闭工作空间导航" hidden></button>
+  <header class="topbar">
+    <button id="workspace-menu-toggle" aria-label="工作空间导航" aria-expanded="false" title="工作空间">☷</button>
+    <div class="breadcrumb">工作空间 <span>/</span> <strong id="current-page">运行总览</strong></div>
     <div class="top-actions">
+      <span id="connection-status" class="connection-status" role="status">正在连接</span>
       <div class="theme-controls">
-        <button id="font-decrease" type="button" title="缩小字体">A-</button>
-        <button id="font-increase" type="button" title="放大字体">A+</button>
-        <button id="theme-toggle" type="button" title="切换日间/夜间模式">☾</button>
+        <button id="font-decrease" type="button" title="缩小字体" aria-label="缩小字体">A−</button>
+        <button id="font-increase" type="button" title="放大字体" aria-label="放大字体">A+</button>
+        <button id="theme-toggle" type="button" title="切换日间/夜间模式" aria-label="切换日间/夜间模式">☾</button>
       </div>
-      <label class="user-switch">用户
-        <select id="active-user"></select>
-      </label>
-      <button id="refresh-btn" type="button">刷新</button>
+      <label class="user-switch"><span class="sr-only">当前用户</span><select id="active-user" aria-label="当前用户"></select></label>
+      <button id="refresh-btn" type="button">↻ 刷新</button>
     </div>
   </header>
 
-  <main>
+  <main id="main-content" tabindex="-1">
+    <div id="connection-banner" class="connection-banner" role="alert" hidden></div>
+
     <section id="view-monitor" class="view active">
       <section class="hero-band monitor-hero">
         <div>
-          <h2>运行态监控</h2>
-          <p id="monitor-subtitle">只读刷新，不自动启动任务。</p>
+          <span class="eyebrow">WORKSPACE OVERVIEW</span><h2>让想法持续向前。</h2>
+          <p id="monitor-subtitle">项目、会话和正在运行的 CLI，在这里连接。</p><p id="cluster-meta" class="cluster-meta">连接控制平面…</p>
         </div>
-        <div class="monitor-hero-pills">
-          <div class="scheduler-mode-control" role="group" aria-label="调度模式">
-            <span>TCP 调度</span>
-            <button id="scheduler-mode-normal" type="button" data-scheduler-mode="normal">普通模式</button>
-            <button id="scheduler-mode-beast" type="button" data-scheduler-mode="beast">Beast 模式</button>
-          </div>
-          <div id="scheduler-pill" class="scheduler-pill">scheduler idle</div>
-          <div id="monitor-health-pill" class="scheduler-pill muted">api check</div>
-        </div>
+        <button class="primary create-shortcut" data-view="tasks" type="button">＋ 创建任务</button>
       </section>
+      <div class="monitor-hero-pills">
+        <span class="live-label"><span class="status-dot"></span>运行状态</span>
+        <div id="monitor-health-pill" class="scheduler-pill muted">API 待检查</div>
+        <div id="scheduler-pill" class="scheduler-pill">调度待命</div>
+        <div class="scheduler-mode-control" role="group" aria-label="调度模式">
+          <button id="scheduler-mode-normal" type="button" data-scheduler-mode="normal">普通模式</button>
+          <button id="scheduler-mode-beast" type="button" data-scheduler-mode="beast">Beast 模式</button>
+        </div>
+      </div>
       <div id="kpi-grid" class="kpi-grid"></div>
-      <div id="monitor-insights" class="monitor-insights"></div>
+      <details class="monitor-details"><summary>更多运行指标 <span>API / 调度窗口 / 网络 / 磁盘</span></summary><div id="monitor-insights" class="monitor-insights"></div></details>
       <div class="ops-grid">
         <section class="panel span2">
-          <div class="section-title"><h2>实时任务</h2><span id="summary">0 tasks</span></div>
-          <div class="monitor-toolbar">
+          <div class="section-title"><h2>任务动态</h2><span id="summary">0 tasks</span></div>
+          <div class="monitor-toolbar"><label class="monitor-search"><span class="sr-only">搜索监控任务</span><input id="monitor-search" type="search" placeholder="搜索任务名称、提示词或 ID…"></label>
             <label class="switch-row compact-switch"><span>只看异常</span><input id="monitor-problem-only" type="checkbox"></label>
             <span id="monitor-problem-count" class="filter-count">0 异常</span>
           </div>
           <div id="monitor-grid" class="tv-grid"></div>
         </section>
         <aside class="panel">
-          <div class="section-title"><h2>警告提醒</h2><span id="alert-count">0</span></div>
+          <div class="section-title"><h2>需要关注</h2><span id="alert-count">0</span></div>
           <div id="alerts" class="alert-list"></div>
+          <div class="aside-guide"><span class="eyebrow">QUICK START</span><h3>从一个明确的目标开始</h3><p>创建任务，选择工作目录，再启动执行。遇到异常时，可在日志中查看上下文。</p><button data-view="tasks" type="button">前往任务工作台 ↗</button></div>
         </aside>
       </div>
     </section>
 
+    <section id="view-projects" class="view">
+      <div class="page-heading"><div><span class="eyebrow">PROJECT SPACE</span><h2>项目与会话</h2><p>找到你的项目，接着上一次的思路继续。</p></div><button class="primary" data-view="tasks">＋ 新建任务</button></div>
+      <div class="project-workspace"><aside class="project-rail"><div class="rail-heading">项目 <span id="project-count"></span></div><input id="project-search" type="search" placeholder="查找项目…"><div id="project-list"></div></aside><section class="history-column"><div class="rail-heading"><strong id="project-name">选择项目</strong><button id="project-refresh" title="刷新项目">↻</button></div><input id="history-search" type="search" placeholder="搜索会话或提示词…"><div id="history-list"></div><button id="history-more" hidden>加载更多会话</button></section><article id="conversation-detail" class="conversation-detail"><div class="workspace-empty"><span>▱</span><h3>每个项目，都有自己的上下文</h3><p>选择左侧项目，查看历史会话与完整提示词。</p></div></article></div>
+    </section>
+    <section id="view-automations" class="view" aria-label="自动任务启动器">
+      <header class="auto-hero">
+        <div><span class="eyebrow">AUTOPILOT / CODEX CLI</span><h2>安排好，然后安心休息。</h2><p>把下一步写下来，让任务在你设定的时间开始。</p><div class="auto-hero-actions"><button class="primary" id="auto-new">＋ 创建自动任务</button><button id="auto-relay">☾ 三轮接力</button></div></div>
+        <div class="auto-hero-clock" aria-hidden="true"><span>YOUR NEXT SHIFT</span><div><b>01<span>:00</span></b><i>＋5h</i><b>06<span>:00</span></b><i>＋5h</i><b>11<span>:00</span></b></div><small>提前预设 · 到点开始 · 每轮独立记录</small></div>
+      </header>
+      <div class="auto-service-bar"><span id="auto-service" role="status">连接调度器…</span><span id="auto-zone-label"></span><button id="auto-refresh" aria-label="刷新自动任务">↻ 刷新</button></div>
+      <p id="auto-error" role="alert" hidden></p><p id="auto-feedback" role="status" hidden></p>
+      <div id="auto-stats" class="auto-stats"></div>
+      <div class="auto-calendar-layout">
+        <section class="auto-calendar-panel"><header class="auto-section-head"><div><span class="eyebrow">SCHEDULE</span><h3 id="auto-month-label">任务日历</h3></div><div class="auto-calendar-tools"><div class="auto-segment" aria-label="日历视图"><button data-auto-calendar="month" class="selected" aria-pressed="true">月</button><button data-auto-calendar="week" aria-pressed="false">周</button></div><button id="auto-today">今天</button><button id="auto-prev" aria-label="上一周期">‹</button><button id="auto-next" aria-label="下一周期">›</button></div></header><div id="auto-calendar" class="auto-calendar"></div><footer class="auto-calendar-legend"><span><i></i>计划启动</span><span><i class="done"></i>执行记录</span><span>点击任务，在右侧编辑计划</span></footer></section>
+        <aside class="auto-agenda-panel"><header class="auto-section-head"><div><span class="eyebrow">DAY AGENDA</span><h3 id="auto-day-label">当天安排</h3></div><button id="auto-add-day" aria-label="在所选日期添加任务">＋</button></header><div id="auto-agenda"></div></aside>
+      </div>
+      <section class="auto-library"><header class="auto-section-head"><div><span class="eyebrow">YOUR AUTOMATIONS</span><h3>我的自动任务</h3></div><div class="auto-library-tools"><input id="auto-search" type="search" placeholder="搜索名称、项目、提示词…" aria-label="搜索自动任务"><select id="auto-filter" aria-label="筛选自动任务"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option><option value="done">已结束</option></select></div></header><div id="auto-cards" class="auto-cards"></div></section>
+      <section class="auto-history-panel"><header class="auto-section-head"><div><span class="eyebrow">RUN HISTORY</span><h3>最近执行</h3></div><span>最近 100 次 · 点击查看会话</span></header><div id="auto-history"></div></section>
+      <div class="auto-footnote"><span>◌</span><p>自动任务需要电脑保持唤醒、后台服务持续运行，并已登录 Codex CLI。5 小时是你设定的启动间隔，不代表额度一定恢复；实际可用额度由账号决定。任务完成或额度耗尽后结束本轮，下一轮按计划启动。</p></div>
+    </section>
+    <section id="view-storage" class="view">
+      <div class="page-heading"><div><span class="eyebrow">WORKSPACE STORAGE</span><h2>存储空间</h2><p>查看项目占用，整理可恢复的缓存。</p></div><span class="storage-access-note">本机存储 · 按需扫描</span></div>
+      <div class="storage-page"><form id="storage-form"><label for="storage-location">选择目录</label><div class="storage-select"><select id="storage-location"></select><button id="storage-scan" class="primary">扫描</button></div><p id="storage-path" class="storage-note"></p></form><p id="storage-error" role="alert"></p><div id="storage-result"><div class="storage-empty">▰<h3>先选择一个项目</h3><p>扫描后查看大小分布和缓存清单。</p></div></div></div>
+    </section>
+    <section id="view-prompts" class="view">
+      <div class="page-heading"><div><span class="eyebrow">PROMPT LIBRARY</span><h2>好提示词，随手可用。</h2><p>保存常用指令，设置模型，快速开始下一次会话。</p></div><button id="prompt-new" class="primary">＋ 新建提示词</button></div>
+      <div class="prompt-controls"><input id="prompt-search" type="search" placeholder="搜索标题、内容或项目…"><button id="prompt-favorites" aria-pressed="false">☆ 只看收藏</button><span id="prompt-count"></span></div><div id="prompt-library" class="prompt-library"></div>
+    </section>
+    <section id="view-terminal" class="view">
+      <div class="page-heading"><div><span class="eyebrow">LIVE TERMINALS</span><h2>CLI 实时查看器</h2><p>直接观看进程的终端画面。输出、颜色和光标刷新保持原样。</p></div><button id="terminal-new-task" class="primary">＋ 新建终端任务</button></div>
+      <div class="live-workspace"><aside class="live-rail"><div class="rail-heading">进程 / 会话 <button id="live-refresh" title="刷新进程">↻</button></div><div id="live-task-list"></div></aside><section class="live-terminal"><header class="live-titlebar"><div class="window-lights"><i></i><i></i><i></i></div><strong id="live-title">选择一个 CLI 进程</strong><span id="live-badge">只读</span></header><div class="live-infobar"><span id="live-process">PTY · 120 × 32</span><span id="live-connection" role="status">等待选择</span><button id="live-follow">回到底部 ↓</button><button id="live-fullscreen">全屏</button></div><div id="live-notice" role="status"></div><div id="live-screen"><div id="live-placeholder"><span>❯_</span><h3>进程的真实画面，而非日志列表</h3><p>选择终端任务，连接到后台持续采集的输出。</p></div></div><footer><span>只读观察 · 关闭网页不会停止进程</span><span>有界缓冲 / 按需传输 / 隐藏暂停</span></footer></section></div>
+    </section>
     <section id="view-tasks" class="view">
-      <div class="task-manager-grid">
-        <section class="panel create-panel">
-          <div class="section-title"><h2>创建任务</h2><span>默认只创建，不立即启动 runner</span></div>
-          <form id="task-form">
-            <label>任务名<input name="title" required placeholder="repo-audit-001"></label>
-            <label>提示词<textarea name="prompt" required rows="8" placeholder="检查仓库并汇报问题"></textarea></label>
-            <label>Codex 启动命令<input name="command" id="command-input" required value="codex exec --sandbox danger-full-access --skip-git-repo-check"></label>
-            <div class="grid2">
-              <label>模型<select name="model" id="task-model"><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="5.5">5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option><option value="custom">自定义(手动输入)</option></select></label>
-              <label>推理强度<select name="reasoning_effort" id="task-reasoning"><option value="low">low</option><option value="medium">medium</option><option value="high" selected>high</option><option value="xhigh">xhigh</option></select></label>
-              <label>自定义模型名<input name="custom_model" id="task-custom-model" placeholder="ccswitch 本地映射模型名，如 glm-4.6" style="display:none"></label>
-              <label>归属用户<select name="owner" id="task-owner"></select></label>
-            </div>
-            <div class="switch-row"><span>Fast 服务层</span><input name="fast_mode" type="checkbox" id="task-fast-mode"></div>
-            <label>Git 账号<select name="git_account_id" id="task-git-account"><option value="">未绑定 Git 账号</option></select></label>
-            <label>工作目录<div class="input-action"><input name="project_dir" id="project-dir" placeholder="留空自动创建用户隔离目录"><button id="browse-workspace-btn" type="button">选择</button></div></label>
-            <div class="switch-row"><span>自动创建项目目录</span><input name="auto_create_project_dir" type="checkbox" id="task-auto-create" checked></div>
-            <div id="workspace-preview" class="workspace-preview"></div>
-            <details class="form-drawer advanced-task-config">
-              <summary>高级配置</summary>
-              <div class="drawer-body">
-                <div class="grid2">
-                  <label>网络模式<select name="network_mode"><option value="cluster">cluster</option><option value="restricted">restricted</option><option value="proxy">proxy</option><option value="host">host</option></select></label>
-                  <label>代理<input name="proxy" placeholder="http://proxy:8080"></label>
-                </div>
-                <label>环境变量<textarea name="env" rows="4" placeholder="KEY=value&#10;NO_PROXY=.svc,.cluster.local"></textarea></label>
-                <div class="grid2">
-                  <label>节点预置模式<select name="node_provision_mode" id="node-provision-mode"><option value="disabled">disabled</option><option value="autoscaler">autoscaler</option><option value="command">command</option></select></label>
-                  <label>节点选择器<input name="node_selector" placeholder="pool=codex,gpu=false"></label>
-                </div>
-                <label>节点预置命令<input name="node_provision_command" id="node-provision-command" placeholder="云厂商扩容命令或内部脚本"></label>
-                <div class="grid2"><label>CPU 限制<input name="cpu_limit" value="1000m"></label><label>内存限制<input name="memory_limit" value="1Gi"></label></div>
-              </div>
-            </details>
-            <div class="button-row"><button class="primary" type="submit">创建任务</button><button id="create-and-start" type="button">创建并启动</button></div>
-          </form>
+      <div class="bench-shell">
+        <aside class="bench-rail">
+          <div class="bench-brand"><span class="bench-logo">✦</span><strong>会话</strong><span id="bench-total">0 会话</span><button id="bench-projects-close" type="button" aria-label="关闭项目列表">×</button></div><span id="bench-mode-badge" class="bench-mode-badge">CLI WORKSPACE</span>
+          <button id="bench-new" class="primary bench-new">＋ 新会话</button>
+          <input id="bench-search" type="search" placeholder="搜索项目或会话" aria-label="搜索工作台">
+          <div class="bench-filters" role="group" aria-label="会话筛选"><button data-bench-filter="all" class="selected">全部</button><button data-bench-filter="active">进行中</button><button data-bench-filter="attention">需关注</button></div>
+          <label class="bench-source-filter"><span class="sr-only">会话来源</span><select id="bench-source" aria-label="会话来源"><option value="all">全部来源</option><option value="local">工作台</option><option value="codex">App 历史</option><option value="pinned">置顶</option></select></label>
+          <div class="bench-project-heading"><span>项目</span><button id="bench-add-project" title="添加项目文件夹" aria-label="添加项目文件夹">＋</button></div>
+          <div id="bench-tree" class="bench-tree"></div>
+          <div id="bench-sync-card" class="bench-sync-card"><div><span class="bench-sync-icon">⇄</span><strong>Codex App</strong><button id="bench-sync" title="读取并同步本机项目与会话">同步</button></div><small id="bench-sync-info">按需读取本机项目与会话</small></div>
+          <div class="bench-scope-bar"><button data-bench-scope="active" class="selected">聊天</button><button data-bench-scope="archived">归档</button><button data-bench-scope="deleted">回收站</button></div><button id="bench-table-toggle" class="bench-subtle">▤ 批量管理</button>
+        </aside>
+        <section class="bench-session">
+          <header class="bench-session-header"><button id="bench-mobile-projects" aria-label="显示项目列表">☰</button><div><div id="bench-path">选择项目，开始工作</div><h2 id="bench-title">今天想完成什么？</h2></div><div class="bench-header-actions"><span id="bench-status"></span><button id="bench-start" hidden>▶ 启动</button><button id="bench-stop" hidden>■ 停止</button><button id="bench-prompt-open" title="查看与编辑提示词">▤ 提示词</button><button id="bench-organize-open" title="会话操作" aria-label="会话操作">•••</button><button id="bench-controls-toggle" aria-expanded="true">✧ 管控</button></div></header>
+          <div class="bench-session-tabs"><button data-bench-tab="conversation" class="selected">会话</button><button data-bench-tab="terminal">❯_ CLI 现场</button><button id="bench-width" title="切换阅读宽度">宽屏阅读</button><span id="bench-live" role="status">准备就绪</span></div>
+          <div id="bench-history-bar" class="bench-history-bar" hidden><div><span>CODEX APP · 历史记录</span><p id="bench-history-info"></p></div><button id="bench-history-pin">☆ 置顶</button><button id="bench-history-export">导出已载入</button><button id="bench-history-refresh">↻ 刷新内容</button></div><div id="bench-history-navigation" class="bench-history-navigation" hidden><button id="bench-history-older">加载更早记录</button><span id="bench-history-count"></span><button id="bench-history-bottom">最新 ↓</button></div>
+          <div id="bench-goal-summary" class="bench-goal-summary" hidden></div><div id="bench-schedule-banner" hidden></div>
+          <div id="bench-feed" class="bench-feed"><div class="bench-welcome"><div class="bench-orbit">✦</div><h2>从想法，到完成。</h2><p>选择项目，写下提示词。CLI 负责执行，工作台负责掌握进展。</p><div class="bench-suggestions"><button data-bench-suggest="梳理这个项目的结构，说明入口、运行方式和需要关注的问题。">⌘ 了解项目</button><button data-bench-suggest="检查当前修改，找出潜在问题并提出具体修复建议。">◇ 审查代码</button><button data-bench-suggest="">◎ 设定长期目标</button></div></div></div>
+          <div id="bench-terminal" hidden><div id="bench-terminal-notice"></div><div id="bench-terminal-screen"></div></div>
+          <div id="bench-history-reuse" class="bench-history-reuse" hidden><span>历史仅供阅读与整理。选择任意用户消息，可复用为新任务。</span><button id="bench-history-new" class="primary">在此项目新建会话 ↗</button></div>
+          <form id="bench-composer" class="bench-composer"><div id="bench-compose-context">新会话</div><textarea id="bench-prompt" rows="3" required placeholder="描述任务，或输入下一步要求…" aria-label="任务提示词"></textarea><div class="bench-compose-toolbar"><label><span class="sr-only">项目目录</span><select id="bench-project"><option value="">默认工作目录</option></select></label><label><span class="sr-only">模型</span><select id="bench-model"><option value="gpt-6-astra">gpt-6-astra</option><option value="gpt-6.1-sol">gpt-6.1-sol</option><option value="gpt-6-sol">gpt-6-sol</option><option value="gpt-6-luna">gpt-6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="5.5">gpt-5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option></select></label><label><span class="sr-only">推理强度</span><select id="bench-effort"><option value="low">轻度</option><option value="medium">标准</option><option value="high" selected>深度</option><option value="xhigh">更深入</option><option value="max">Max</option><option value="ultra">Ultra</option></select></label><span class="bench-spacer"></span><button id="bench-draft" type="button" title="保存后手动启动">存为待办</button><button id="bench-send" class="primary" type="submit">开始任务 ↑</button></div><div class="bench-composer-foot"><span id="bench-compose-hint">⌘ / Ctrl + Enter 发送 · 提示词草稿自动保留</span><span>由 Codex CLI 执行</span></div></form>
+          <p id="bench-error" role="alert"></p>
         </section>
+        <aside id="bench-control-panel" class="bench-control-panel">
+          <header><span class="bench-control-icon">✧</span><div><h3>智能管控</h3><p>目标 · 恢复 · 时间</p></div><button id="bench-controls-close" type="button" aria-label="关闭智能管控">×</button></header>
+          <div id="bench-history-control-note" class="bench-control-card" hidden><strong>历史只读</strong><p>可查看记录，或复用提示词创建新任务。</p><button id="bench-history-control-new" type="button">新建任务 ↗</button></div>
+          <form id="bench-policy">
+            <section class="bench-control-card"><div class="bench-card-title"><strong>◎ 任务目标</strong><span>GOAL</span></div><textarea id="bench-goal" rows="4" placeholder="希望最终达到什么结果？留空为普通会话。" aria-label="任务目标"></textarea><label class="bench-toggle">持续推进目标<input id="bench-auto-goal" type="checkbox"></label><p>目标会随提示词交给 CLI。开启后，未完成的回合继续 /goal resume。</p></section>
+            <section class="bench-control-card"><div class="bench-card-title"><strong>↻ 自动重连</strong><span id="bench-retries">0 次恢复</span></div><label class="bench-toggle">异常后自动恢复<input id="bench-auto-restart" type="checkbox" checked></label><p>429、断线或临时故障后等待重试；有目标时发送 /goal resume。</p><div class="bench-control-grid"><label>等待秒数<input id="bench-retry-delay" type="number" value="30" min="0" max="86400"></label><label>重试上限<select id="bench-retry-limit"><option value="3">3 次</option><option value="10">10 次</option><option value="0">不限</option></select></label></div></section>
+            <section class="bench-control-card"><div class="bench-card-title"><strong>◷ 时间安排</strong><span>本地时间</span></div><div class="bench-mode-options"><label><input name="bench-timing" type="radio" value="now" checked>现在</label><label><input name="bench-timing" type="radio" value="delay">倒计时</label><label><input name="bench-timing" type="radio" value="at">预约</label></div><label id="bench-delay-wrap" hidden>多少分钟后开始<input id="bench-delay" type="number" value="10" min="1" max="525600"></label><label id="bench-at-wrap" hidden>开始时间<input id="bench-start-at" type="datetime-local" step="1"></label><label>运行时长<select id="bench-duration"><option value="0">不限时</option><option value="900">15 分钟</option><option value="1800">30 分钟</option><option value="3600">1 小时</option><option value="7200">2 小时</option><option value="14400">4 小时</option><option value="custom">自定义分钟</option></select></label><label id="bench-duration-wrap" hidden>运行分钟数<input id="bench-duration-minutes" type="number" min="1" max="525600" value="60"></label><label>最晚停止时间（可选）<input id="bench-stop-at" type="datetime-local" step="1"></label><p>从首次启动计时，重连不重置。到点停止并退出自动恢复。服务需保持运行。</p></section>
+            <button id="bench-save-policy" class="primary" type="submit" hidden>保存管控设置</button><span id="bench-policy-feedback" role="status"></span>
+          </form>
+          <div id="bench-runtime" class="bench-runtime"></div>
+        </aside>
+      </div>
+      <details id="bench-legacy-table" hidden><summary>批量管理与导出</summary>
+      <div class="task-manager-grid">
         <section class="panel span2 task-list-panel">
           <div class="section-title"><h2>任务管理</h2><span>编辑提示词、恢复、停止、删除</span></div>
           <div id="task-summary-strip" class="task-summary-strip"></div>
@@ -125,6 +173,7 @@
           <div class="table-wrap"><table id="task-table" class="data-table task-table"></table></div>
         </section>
       </div>
+      </details>
     </section>
 
     <section id="view-local-import" class="view">
@@ -145,51 +194,47 @@
     </section>
 
     <section id="view-stats" class="view">
+      <section class="page-heading stats-heading">
+        <div><span class="eyebrow">OBSERVABILITY</span><h2>统计中心</h2><p>聚合吞吐、网络、磁盘与任务效率，快速识别运行趋势。</p></div>
+        <label class="inline-select">统计窗口<select id="stats-window"><option value="1m">1 分钟</option><option value="5m" selected>5 分钟</option><option value="30m">30 分钟</option><option value="1h">1 小时</option></select></label>
+      </section>
       <section class="panel full-panel">
-        <div class="section-title"><h2>统计中心</h2><label class="inline-select">窗口<select id="stats-window"><option value="1m">1 分钟</option><option value="5m" selected>5 分钟</option><option value="30m">30 分钟</option><option value="1h">1 小时</option></select></label></div>
         <div id="stats-summary" class="kpi-grid compact"></div>
         <div id="stats-quality-banner" class="stats-quality-banner"></div>
         <div class="stats-chart-shell">
-          <div class="chart-topline"><strong>实时吞吐画像</strong><div id="stats-chart-pills" class="chart-metric-pills"></div></div>
-          <svg id="stats-chart" class="chart" viewBox="0 0 900 260" role="img" aria-label="统计图表"></svg>
-        </div>
-        <div class="stats-sample-panel">
-          <div class="section-title"><h2>最近采样</h2><span>按时间核对图表数据</span></div>
-          <div class="table-wrap"><table id="stats-sample-table" class="data-table compact-table"></table></div>
-        </div>
-        <div class="stats-detail-grid">
-          <section class="stats-detail-card">
-            <div class="section-title"><h2>吞吐表</h2><span>throughput</span></div>
-            <div id="throughput-meta" class="stats-table-meta"></div>
-            <div class="table-wrap"><table id="throughput-table" class="data-table compact-table"></table></div>
-          </section>
-          <section class="stats-detail-card">
-            <div class="section-title"><h2>网络上传下载</h2><span>rx / tx</span></div>
-            <div id="network-meta" class="stats-table-meta"></div>
-            <div class="table-wrap"><table id="network-table" class="data-table compact-table"></table></div>
-          </section>
-          <section class="stats-detail-card">
-            <div class="section-title"><h2>节点磁盘 I/O</h2><span>disk io</span></div>
-            <div id="disk-meta" class="stats-table-meta"></div>
-            <div class="table-wrap"><table id="disk-table" class="data-table compact-table"></table></div>
-          </section>
-          <section class="stats-detail-card">
-            <div class="section-title"><h2>任务运行快照</h2><span>tasks</span></div>
-            <div id="task-metrics-meta" class="stats-table-meta"></div>
-            <div class="table-wrap"><table id="task-metrics-table" class="data-table compact-table"></table></div>
-          </section>
+          <div class="chart-topline"><div><strong>实时吞吐趋势</strong><span>吞吐、网络流量与磁盘写入</span></div><div id="stats-chart-pills" class="chart-metric-pills"></div></div>
+          <svg id="stats-chart" class="chart" viewBox="0 0 960 320" role="img" aria-label="实时吞吐趋势图"></svg>
         </div>
       </section>
       <div class="stats-grid">
-        <section class="panel stat-card"><div class="section-title"><h2>吞吐趋势</h2><span>throughput</span></div><strong id="throughput-value">0 B/s</strong><small>最近采样综合速率</small><svg id="throughput-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="吞吐趋势"></svg></section>
-        <section class="panel stat-card"><div class="section-title"><h2>任务速度</h2><span>tasks</span></div><strong id="task-speed-value">0/min</strong><small>完成速率与运行耗时</small><svg id="task-speed-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="任务速度"></svg></section>
-        <section class="panel stat-card"><div class="section-title"><h2>网络上传下载</h2><span>network</span></div><strong id="network-value">0 B/s</strong><small>rx / tx 实时速率</small><svg id="network-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="网络上传下载"></svg></section>
-        <section class="panel stat-card"><div class="section-title"><h2>节点磁盘写入</h2><span>disk</span></div><strong id="disk-value">0 B/s</strong><small>节点块设备写入速率</small><svg id="disk-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="节点磁盘写入"></svg></section>
-        <section class="panel stat-card distribution-card"><div class="section-title"><h2>任务状态分布</h2><span>status</span></div><strong id="status-distribution-value">0 tasks</strong><small>当前窗口任务构成</small><svg id="status-distribution-chart" class="mini-chart distribution-chart" viewBox="0 0 420 150" role="img" aria-label="任务状态分布"></svg><div id="status-distribution-detail" class="status-detail-list"></div></section>
+        <section class="panel stat-card tone-blue"><div class="section-title"><h2>吞吐趋势</h2><span>throughput</span></div><strong id="throughput-value">0 B/s</strong><small>最近采样综合速率</small><svg id="throughput-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="吞吐趋势"></svg></section>
+        <section class="panel stat-card tone-violet"><div class="section-title"><h2>任务速度</h2><span>tasks</span></div><strong id="task-speed-value">0/min</strong><small>单位时间内完成的任务</small><svg id="task-speed-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="任务速度"></svg></section>
+        <section class="panel stat-card tone-green"><div class="section-title"><h2>网络上传下载</h2><span>network</span></div><strong id="network-value">0 B/s</strong><small>rx / tx 实时速率</small><svg id="network-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="网络上传下载"></svg></section>
+        <section class="panel stat-card tone-rose"><div class="section-title"><h2>节点磁盘写入</h2><span>disk</span></div><strong id="disk-value">0 B/s</strong><small>节点块设备写入速率</small><svg id="disk-chart" class="mini-chart" viewBox="0 0 420 150" role="img" aria-label="节点磁盘写入"></svg></section>
+        <section class="panel stat-card distribution-card tone-amber"><div class="section-title"><h2>任务状态分布</h2><span>status</span></div><strong id="status-distribution-value">0 tasks</strong><small>当前窗口任务构成</small><svg id="status-distribution-chart" class="mini-chart distribution-chart" viewBox="0 0 420 150" role="img" aria-label="任务状态分布"></svg><div id="status-distribution-detail" class="status-detail-list"></div></section>
       </div>
+      <details class="stats-data-details">
+        <summary><span><strong>原始数据明细</strong><small>采样记录、吞吐、网络、磁盘与任务快照</small></span><b>展开查看</b></summary>
+        <div class="stats-data-body">
+          <div class="stats-sample-panel">
+            <div class="section-title"><h2>最近采样</h2><span>按时间核对图表数据</span></div>
+            <div class="table-wrap"><table id="stats-sample-table" class="data-table compact-table"></table></div>
+          </div>
+          <div class="stats-detail-grid">
+            <section class="stats-detail-card"><div class="section-title"><h2>吞吐表</h2><span>throughput</span></div><div id="throughput-meta" class="stats-table-meta"></div><div class="table-wrap"><table id="throughput-table" class="data-table compact-table"></table></div></section>
+            <section class="stats-detail-card"><div class="section-title"><h2>网络上传下载</h2><span>rx / tx</span></div><div id="network-meta" class="stats-table-meta"></div><div class="table-wrap"><table id="network-table" class="data-table compact-table"></table></div></section>
+            <section class="stats-detail-card"><div class="section-title"><h2>节点磁盘 I/O</h2><span>disk io</span></div><div id="disk-meta" class="stats-table-meta"></div><div class="table-wrap"><table id="disk-table" class="data-table compact-table"></table></div></section>
+            <section class="stats-detail-card"><div class="section-title"><h2>任务运行快照</h2><span>tasks</span></div><div id="task-metrics-meta" class="stats-table-meta"></div><div class="table-wrap"><table id="task-metrics-table" class="data-table compact-table"></table></div></section>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section id="view-audit" class="view">
+      <section class="page-heading">
+        <div><span class="eyebrow">TRACEABILITY</span><h2>审计中心</h2><p>按任务与操作主体追踪平台事件和状态变更。</p></div>
+        <span class="page-heading-code">EVENT STREAM</span>
+      </section>
       <div class="audit-grid">
         <section class="panel"><div class="section-title"><h2>任务索引</h2><span>按任务查看数据库记录</span></div><div id="audit-task-list" class="audit-task-list"></div></section>
         <section class="panel span2">
@@ -313,6 +358,10 @@
     </section>
 
     <section id="view-settings" class="view">
+      <section class="page-heading">
+        <div><span class="eyebrow">SYSTEM CONFIGURATION</span><h2>平台设置</h2><p>集中配置任务默认值、认证、调度与治理策略。</p></div>
+        <span class="page-heading-code">ADMIN ONLY</span>
+      </section>
       <div class="settings-grid">
         <section class="panel settings-panel">
           <div class="section-title"><h2>平台设置</h2><span>持久化到 data/settings.json</span></div>
@@ -321,14 +370,14 @@
             <div class="settings-tabs" role="tablist" aria-label="平台设置分区">
               <button id="settings-tab-base" class="active" data-settings-tab="base" type="button" role="tab" aria-controls="settings-panel-base" aria-selected="true">基础</button>
               <button id="settings-tab-auth" data-settings-tab="auth" type="button" role="tab" aria-controls="settings-panel-auth" aria-selected="false">认证</button>
-              <button id="settings-tab-throughput" data-settings-tab="throughput" type="button" role="tab">吞吐调度</button>
+              <button id="settings-tab-throughput" data-settings-tab="throughput" type="button" role="tab" aria-controls="settings-panel-throughput" aria-selected="false">吞吐调度</button>
               <button id="settings-tab-recovery" data-settings-tab="recovery" type="button" role="tab" aria-controls="settings-panel-recovery" aria-selected="false">恢复调度</button>
               <button id="settings-tab-governance" data-settings-tab="governance" type="button" role="tab" aria-controls="settings-panel-governance" aria-selected="false">统计审计</button>
             </div>
             <div id="settings-panel-base" class="settings-panel-body active" data-settings-panel="base" role="tabpanel" aria-labelledby="settings-tab-base">
               <div class="settings-section-heading"><strong>任务默认值</strong><span>影响新建任务的模型、命令和工作区策略。</span></div>
               <label>默认启动命令<input name="default_command" id="settings-default-command"></label>
-              <div class="grid2"><label>默认模型<select name="default_model" id="settings-default-model"><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="5.5">5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option></select></label><label>默认推理强度<select name="default_reasoning_effort" id="settings-default-reasoning"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label></div>
+              <div class="grid2"><label>默认模型<select name="default_model" id="settings-default-model"><option value="gpt-6-astra">gpt-6-astra</option><option value="gpt-6.1-sol">gpt-6.1-sol</option><option value="gpt-6-sol">gpt-6-sol</option><option value="gpt-6-luna">gpt-6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="5.5">gpt-5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option></select></label><label>默认推理强度<select name="default_reasoning_effort" id="settings-default-reasoning"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">Max</option><option value="ultra">Ultra</option></select></label></div>
               <div class="switch-row"><span>默认启用 Fast 服务层</span><input name="default_fast_mode" type="checkbox" id="settings-default-fast"></div>
               <label>默认项目根目录<input name="default_project_root" id="settings-project-root"></label>
               <label>用户工作区根目录<input name="user_workspace_root" id="settings-user-root" placeholder="留空使用 default_project_root/users"></label>
@@ -341,7 +390,7 @@
               <label>外部 .codex 路径<input name="external_codex_path" id="settings-codex-path" placeholder="/home/user/.codex"></label>
               <label>挂载到 runner 内路径<input name="codex_mount_path" id="settings-codex-mount" value="/root/.codex"></label>
               <div class="switch-row"><span>API 自动检测</span><input name="api_key_monitor_enabled" type="checkbox" id="settings-api-monitor"></div>
-              <div class="grid2"><label>API 检测间隔<select name="api_probe_interval" id="settings-api-interval"><option value="1m">1 分钟</option><option value="5m">5 分钟</option><option value="15m">15 分钟</option><option value="30m">半小时</option></select></label><label>API 检测模型<select name="api_probe_model" id="settings-api-model"><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="5.5">5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option></select></label></div>
+              <div class="grid2"><label>API 检测间隔<select name="api_probe_interval" id="settings-api-interval"><option value="1m">1 分钟</option><option value="5m">5 分钟</option><option value="15m">15 分钟</option><option value="30m">半小时</option></select></label><label>API 检测模型<select name="api_probe_model" id="settings-api-model"><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="gpt-6-astra">gpt-6-astra</option><option value="gpt-6.1-sol">gpt-6.1-sol</option><option value="gpt-6-sol">gpt-6-sol</option><option value="gpt-6-luna">gpt-6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="5.5">gpt-5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option></select></label></div>
               <label id="settings-mac-mode-row" hidden>Mac 调度模式<select name="local_mac_execution_mode" id="settings-mac-mode"><option value="normal">普通模式</option><option value="beast">Beast 模式</option></select></label>
             </div>
             <div id="settings-panel-recovery" class="settings-panel-body" data-settings-panel="recovery" role="tabpanel" aria-labelledby="settings-tab-recovery" hidden>
@@ -377,18 +426,78 @@
   </main>
 
   <dialog id="detail-dialog"><form method="dialog"><header><h2 id="detail-title">详情</h2><button type="button" value="close" data-dialog-close>关闭</button></header><div id="detail-summary" class="detail-summary" hidden></div><div id="detail-log-table" class="detail-log-table" hidden></div><pre id="detail-text"></pre></form></dialog>
-  <dialog id="terminal-dialog" class="terminal-dialog"><div class="terminal-shell"><header><div><h2 id="terminal-title">任务终端</h2><span id="terminal-status"></span></div><button type="button" data-dialog-close>关闭</button></header><pre id="terminal-output" class="terminal-output"></pre><form id="terminal-continue-form" class="terminal-input-row"><textarea id="terminal-prompt" name="prompt" rows="2" placeholder="输入新提示词继续此会话" required></textarea><button class="primary" type="submit">继续</button></form></div></dialog>
+  <dialog id="terminal-dialog" class="terminal-dialog" aria-labelledby="terminal-title">
+    <div class="terminal-shell">
+      <header id="session-handle"><div><span class="session-eyebrow">LIVE SESSION / CLI 查看器</span><h2 id="terminal-title">任务会话</h2><span id="terminal-status"></span></div><div class="session-actions"><button id="session-dock" type="button">停靠展开</button><button type="button" data-dialog-close>关闭</button></div></header>
+      <nav id="session-tabs" role="tablist" aria-label="已打开的任务（最多四个）"></nav>
+      <div class="session-layout">
+        <aside class="session-sidebar"><h3>任务目标</h3><p id="session-goal"></p><h3>运行阶段</h3><div id="session-steps"></div><h3>当前活动</h3><p id="session-activity"></p><h3>会话</h3><code id="session-id"></code><h3>累计用量</h3><strong id="session-runtime"></strong><h3>最近活动</h3><span id="session-last-active"></span><h3>恢复 / 错误</h3><p id="session-error"></p><h3>调度与容量</h3><p id="session-capacity">读取本机并发状态…</p><p class="session-note">关闭网页不会停止后台任务。服务器配额和预算规则待接入。</p></aside>
+        <section class="session-main"><div class="session-toolbar"><span id="session-connection" role="status">连接中…</span><div><button id="session-view" type="button">查看原始输出</button><button id="session-live" type="button">跟随实时 ↓</button><button id="session-forget" type="button" title="仅移除查看标签，不停止任务">移除标签</button></div></div><div id="session-gap" role="status"></div><div id="terminal-output" class="terminal-output" tabindex="0" aria-label="任务输出"></div><form id="terminal-continue-form" class="terminal-input-row"><label class="session-compose">结束后继续会话<textarea id="terminal-prompt" name="prompt" rows="2" placeholder="提交新提示词；不是向运行中的终端发送按键" required></textarea></label><button class="primary" type="submit" disabled>继续</button></form></section>
+      </div>
+    </div>
+  </dialog>
   <dialog id="edit-dialog"><form id="edit-form" method="dialog"><header><h2>编辑任务</h2><button type="button" value="close" data-dialog-close>关闭</button></header><div class="dialog-body edit-dialog-body"><div id="edit-context" class="edit-context"></div><input type="hidden" name="id"><label>任务名<input name="title" required></label><label>提示词<textarea name="prompt" rows="10" required></textarea></label><label>启动命令<input name="command"></label><label>Git 账号<select name="git_account_id" id="edit-git-account"><option value="">未绑定 Git 账号</option></select></label><div class="button-row edit-actions"><button class="primary" value="save">保存</button></div></div></form></dialog>
   <dialog id="run-confirm-dialog"><form method="dialog"><header><h2 id="run-confirm-title">确认运行</h2><button type="button" value="close" data-dialog-close>关闭</button></header><div class="dialog-body run-confirm-body"><p id="run-confirm-message" class="confirm-warning"></p><dl id="run-confirm-details" class="confirm-details"></dl><div class="button-row confirm-actions"><button id="run-confirm-cancel" type="button" value="cancel">取消</button><button id="run-confirm-approve" class="primary" type="button" value="approve">确认执行</button></div></div></form></dialog>
   <dialog id="workspace-dialog"><form method="dialog"><header><h2 id="workspace-dialog-title">选择工作目录</h2><button type="button" value="close" data-dialog-close>关闭</button></header><div class="workspace-picker"><div class="picker-path" id="workspace-current"></div><div class="button-row"><button id="workspace-parent" type="button">上级</button><button id="workspace-use-current" class="primary" type="button">使用当前目录</button></div><div id="workspace-list" class="workspace-list"></div></div></form></dialog>
   <script>
     (function() {
       var theme = localStorage.getItem('codex-theme') || 'dark';
-      var fontSize = localStorage.getItem('codex-font-size') || '13';
+      var fontSize = localStorage.getItem('codex-font-size') || '14';
       document.documentElement.setAttribute('data-theme', theme);
       document.documentElement.style.setProperty('--font-size', fontSize + 'px');
     })();
   </script>
+  <dialog id="task-create-dialog" aria-labelledby="task-composer-title"><header class="composer-heading"><div><span class="eyebrow">NEW TASK</span><h2 id="task-composer-title">从一个目标开始</h2><p>设置提示词与运行方式，准备好后再启动。</p></div><button type="button" data-dialog-close>关闭</button></header>        <section class="panel create-panel">
+
+          <form id="task-form">
+            <label>任务名<input name="title" required placeholder="repo-audit-001"></label>
+            <label>提示词<textarea name="prompt" required rows="8" placeholder="检查仓库并汇报问题"></textarea></label>
+            <label class="execution-choice">运行方式<select id="task-terminal-mode" name="terminal_mode"><option value="">标准执行</option><option value="pty">实时终端（原生 POSIX PTY）</option></select></label>
+            <label>Codex 启动命令<input name="command" id="command-input" required value="codex exec --sandbox danger-full-access --skip-git-repo-check"></label>
+            <div class="grid2">
+              <label>模型<select name="model" id="task-model"><option value="gpt-6-astra">gpt-6-astra</option><option value="gpt-6.1-sol">gpt-6.1-sol</option><option value="gpt-6-sol">gpt-6-sol</option><option value="gpt-6-luna">gpt-6-luna</option><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="gpt-5.6-luna">gpt-5.6-luna</option><option value="5.5">gpt-5.5</option><option value="5.4">5.4</option><option value="5.4mini">5.4mini</option><option value="custom">自定义（手动输入）</option></select></label>
+              <label>推理强度<select name="reasoning_effort" id="task-reasoning"><option value="low">low</option><option value="medium">medium</option><option value="high" selected>high</option><option value="xhigh">xhigh</option><option value="max">Max</option><option value="ultra">Ultra</option></select></label>
+              <label>自定义模型名<input name="custom_model" id="task-custom-model" placeholder="ccswitch 本地映射模型名，如 glm-4.6" style="display:none"></label>
+              <label>归属用户<select name="owner" id="task-owner"></select></label>
+            </div>
+            <div class="switch-row"><span>Fast 服务层</span><input name="fast_mode" type="checkbox" id="task-fast-mode"></div>
+            <label>Git 账号<select name="git_account_id" id="task-git-account"><option value="">未绑定 Git 账号</option></select></label>
+            <label>工作目录<div class="input-action"><input name="project_dir" id="project-dir" placeholder="留空自动创建用户隔离目录"><button id="browse-workspace-btn" type="button">选择</button></div></label>
+            <div class="switch-row"><span>自动创建项目目录</span><input name="auto_create_project_dir" type="checkbox" id="task-auto-create" checked></div>
+            <div id="workspace-preview" class="workspace-preview"></div>
+            <details class="form-drawer advanced-task-config">
+              <summary>高级配置</summary>
+              <div class="drawer-body">
+                <div class="grid2">
+                  <label>网络模式<select name="network_mode"><option value="cluster">cluster</option><option value="restricted">restricted</option><option value="proxy">proxy</option><option value="host">host</option></select></label>
+                  <label>代理<input name="proxy" placeholder="http://proxy:8080"></label>
+                </div>
+                <label>环境变量<textarea name="env" rows="4" placeholder="KEY=value&#10;NO_PROXY=.svc,.cluster.local"></textarea></label>
+                <div class="grid2">
+                  <label>节点预置模式<select name="node_provision_mode" id="node-provision-mode"><option value="disabled">disabled</option><option value="autoscaler">autoscaler</option><option value="command">command</option></select></label>
+                  <label>节点选择器<input name="node_selector" placeholder="pool=codex,gpu=false"></label>
+                </div>
+                <label>节点预置命令<input name="node_provision_command" id="node-provision-command" placeholder="云厂商扩容命令或内部脚本"></label>
+                <div class="grid2"><label>CPU 限制<input name="cpu_limit" value="1000m"></label><label>内存限制<input name="memory_limit" value="1Gi"></label></div>
+              </div>
+            </details>
+            <div class="button-row"><button class="primary" type="submit">创建任务</button><button id="create-and-start" type="button">创建并启动</button></div>
+          </form>
+        </section>
+</dialog>
+  <dialog id="bench-organizer" class="bench-dialog"><form id="bench-organize-form"><header><div><span class="bench-dialog-kicker">CONVERSATION</span><h2>管理会话</h2></div><button type="button" data-dialog-close aria-label="关闭会话操作">×</button></header><label>会话名称<input id="bench-rename" maxlength="200" required></label><label>所属项目<select id="bench-move-project"></select></label><p>移动会话会切换后续执行的目录，现有项目文件保持原位。</p><div class="bench-organize-actions"><button id="bench-rename-save" type="submit" class="primary">保存名称与项目</button><button id="bench-archive" type="button">归档会话</button><button id="bench-restore" type="button" hidden>恢复会话</button><button id="bench-delete" type="button" class="bench-danger">移入回收站</button></div><p id="bench-organize-error" role="alert"></p></form></dialog>
+  <dialog id="bench-prompt-studio" class="bench-dialog"><header><div><span class="bench-dialog-kicker">PROMPT STUDIO</span><h2>提示词与目标</h2></div><button type="button" data-dialog-close aria-label="关闭提示词工作室">×</button></header><div class="bench-studio-tabs"><button data-studio="prompt" class="selected">本轮提示词</button><button data-studio="goal">任务目标</button></div><div class="bench-studio-meta"><span id="bench-studio-model"></span><span id="bench-studio-count"></span></div><textarea id="bench-studio-text" rows="12" aria-label="查看或编辑提示词"></textarea><p id="bench-studio-hint"></p><footer><button id="bench-studio-copy" type="button">复制</button><button id="bench-studio-library" type="button">存入提示词库</button><span class="bench-spacer"></span><button id="bench-studio-save" class="primary" type="button">放入输入框</button><button id="bench-goal-apply" type="button" hidden>修改目标并继续</button></footer><p id="bench-studio-error" role="alert"></p></dialog>
+  <dialog id="bench-project-dialog"><form id="bench-project-form"><header><h2>添加项目文件夹</h2><button type="button" data-dialog-close>关闭</button></header><p>关联已有目录，随后即可在该项目创建 CLI 会话。</p><label>目录路径<input id="bench-project-path" required placeholder="粘贴已有目录，或输入新项目目录"></label><label class="bench-project-create"><input type="checkbox" id="bench-project-create"> 新建此项目文件夹（目录不存在时创建）</label><div id="bench-folder-list"></div><p id="bench-project-error" role="alert"></p><button class="primary" type="submit">添加项目</button></form></dialog>
+  <dialog id="prompt-editor"><form id="prompt-editor-form"><header><div><span class="eyebrow">PROMPT STUDIO</span><h2 id="prompt-editor-title">新建提示词</h2></div><button type="button" data-dialog-close>关闭</button></header><input name="id" type="hidden"><label>名称<input name="title" required maxlength="200" placeholder="例如：代码审查与风险检查"></label><label>提示词<textarea name="content" required rows="12" maxlength="100000" placeholder="写下可复用的目标、约束和交付要求…"></textarea></label><div class="grid2"><label>关联项目路径（可选）<input name="project"></label><label>模型（可选）<input name="model" placeholder="沿用任务默认值"></label></div><div class="grid2"><label>推理强度<select name="effort"><option>low</option><option>medium</option><option selected>high</option><option>xhigh</option><option>max</option><option>ultra</option></select></label><label class="switch-row">收藏<input type="checkbox" name="favorite"></label></div><p id="prompt-editor-error" role="alert"></p><button class="primary" type="submit">保存提示词</button></form></dialog>
+  <script src="/vendor/xterm/xterm.js"></script>
   <script src="/app.js"></script>
+  <script src="/session-console.js"></script>
+  <script src="/workspace.js"></script>
+  <script src="/terminal-viewer.js"></script>
+
+  <script src="/history-tools.js"></script>
+  <script src="/storage.js"></script>
+  <script src="/workbench.js"></script>
+  <script src="/automations.js"></script>
 </body>
 </html>

@@ -8,6 +8,8 @@ import os
 import platform
 import pwd
 import signal
+import shlex
+from .terminal_runtime import terminal_hub, spawn_pty, drain_pty, iter_pipe_output
 import socketserver
 import subprocess
 import threading
@@ -23,7 +25,7 @@ from uuid import uuid4
 
 TERMINAL_WORKER_STATES = {"succeeded", "failed", "canceled"}
 WORKER_API_VERSION = 2
-WORKER_CAPABILITIES = ("dynamic_roots",)
+WORKER_CAPABILITIES = ("dynamic_roots", "terminal_view")
 
 
 @dataclass
@@ -35,6 +37,8 @@ class WorkerTask:
     command: str
     workspace: str
     env: dict[str, str]
+    terminal_mode: bool = False
+    log_seq: int = 0
     attempt: int = 1
     session_id: str = field(default_factory=lambda: f"mac-{uuid4().hex[:12]}")
     state: str = "running"
@@ -47,7 +51,9 @@ class WorkerTask:
     stop_requested: bool = False
 
     def add_log(self, message: str) -> None:
-        self.logs.append({"seq": len(self.logs) + 1, "timestamp": time.time(), "message": message})
+        self.log_seq += 1
+        self.logs.append({"seq": self.log_seq, "timestamp": time.time(), "message": message[:32768]})
+        self.logs[:] = self.logs[-80:]
 
     def snapshot(self, after: int = 0) -> dict[str, Any]:
         return {
@@ -60,7 +66,7 @@ class WorkerTask:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "logs": [item for item in self.logs if int(item["seq"]) > after],
-            "next_cursor": len(self.logs),
+            "next_cursor": self.log_seq,
         }
 
 
@@ -107,6 +113,7 @@ class WorkerRegistry:
                 command=str(payload.get("command") or "").strip(),
                 workspace=self._workspace(str(payload.get("workspace") or "")),
                 env={str(key): str(value) for key, value in (payload.get("env") or {}).items()},
+                terminal_mode=bool(payload.get("terminal_mode")),
                 attempt=self.attempts.get(task_id, 0) + 1,
             )
             self.attempts[task_id] = task.attempt
@@ -131,6 +138,20 @@ class WorkerRegistry:
                 raise KeyError(task_id)
             task.stop_requested = True
             process = task.process
+        if task.terminal_mode and task.pid and task.state == "running":
+            try:
+                os.killpg(task.pid, signal.SIGTERM)
+                def force_stop():
+                    if task.state == "running":
+                        try:
+                            os.killpg(task.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                timer = threading.Timer(3, force_stop)
+                timer.daemon = True
+                timer.start()
+            except ProcessLookupError:
+                pass
         if process and process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -151,6 +172,16 @@ class WorkerRegistry:
         env["CODEX_WORKDIR"] = task.workspace
         env["CODEX_TASK_ID"] = task.id
         try:
+            if task.terminal_mode:
+                pid, master = spawn_pty(task.command + " -- " + shlex.quote(task.prompt), cwd=task.workspace, env=env)
+                task.pid = pid
+                terminal_hub.begin(task.id, kind="pty", pid=pid)
+                if task.stop_requested:
+                    os.killpg(pid, signal.SIGTERM)
+                code = drain_pty(pid, master, lambda chunk: terminal_hub.append(task.id, chunk))
+                terminal_hub.finish(task.id)
+                self._finish(task, code)
+                return
             process = subprocess.Popen(
                 ["/bin/zsh", "-lc", task.command],
                 text=True,
@@ -174,7 +205,7 @@ class WorkerRegistry:
             if process.stdin:
                 threading.Thread(target=self._write_stdin, args=(process, task.stdin_text), daemon=True).start()
             if process.stdout:
-                for line in process.stdout:
+                for line in iter_pipe_output(process.stdout, task.id, process.pid):
                     task.add_log(line.rstrip())
             self._finish(task, process.wait())
         except Exception as exc:
@@ -286,6 +317,10 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "root": str(root),
                     "allowed_roots": [str(path) for path in self.server.registry.allowed_roots],
                 })
+                return
+            if len(parts) == 4 and parts[:2] == ["v1", "tasks"] and parts[3] == "terminal" and method == "GET":
+                query = parse_qs(parsed.query)
+                self._json(HTTPStatus.OK, terminal_hub.read(parts[2], int((query.get("cursor") or ["0"])[0]), (query.get("epoch") or [""])[0]))
                 return
             if len(parts) == 3 and parts[:2] == ["v1", "tasks"] and method == "GET":
                 after = int((parse_qs(parsed.query).get("after") or ["0"])[0])

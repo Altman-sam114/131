@@ -1,0 +1,4 @@
+# Optional native ConPTY viewer; no dependency on macOS/Linux.
+pywinpty==3.0.5; sys_platform == "win32"
+# IANA timezone database for daily/weekly automation schedules on Windows.
+tzdata>=2024.1; sys_platform == "win32"

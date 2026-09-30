@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import ipaddress
+import logging
 import mimetypes
 import os
 import platform
-import pwd
+from .workbench import build_workbench, conversation_key, control_policy, resumable_session
+from .terminal_runtime import windows_terminal_available
+import getpass
 import re
 import shlex
 import shutil
@@ -21,8 +26,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .platform_compat import project_identity, project_label
 from .config import Settings, load_settings
 from .database import PlatformDatabase
+from .codex_history import CodexHistory
+from .storage import StorageManager
+from .automations import AutomationStore, normalize as normalize_automation, number as automation_number, next_occurrence, ACTIVE as AUTOMATION_ACTIVE
 from .kubernetes import recovery_command
 from .mac_worker import MacWorkerError
 from .models import TaskNotFound
@@ -31,6 +40,7 @@ from .state import TaskStore
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_ROOT = ROOT / "web"
+SETTINGS_LOCK = threading.RLock()
 
 DEFAULT_UI_SETTINGS = {
     "statistics_enabled": True,
@@ -39,14 +49,14 @@ DEFAULT_UI_SETTINGS = {
     "external_codex_path": "",
     "codex_mount_path": "/root/.codex",
     "default_command": "",
-    "default_model": "5.5",
+    "default_model": "gpt-6-astra",
     "default_reasoning_effort": "high",
     "default_fast_mode": False,
     "default_project_root": "",
     "auto_create_project_dir": True,
     "api_key_monitor_enabled": True,
     "api_probe_interval": "5m",
-    "api_probe_model": "5.5",
+    "api_probe_model": "gpt-5.6-luna",
     "local_mac_execution_mode": "normal",
     "auto_recover_enabled": True,
     "recovery_beast_mode": False,
@@ -90,7 +100,21 @@ MODEL_NAME_MAP = {
     "gpt-5.6-luna": "gpt-5.6-luna",
     "gpt-5.6-sol": "gpt-5.6-sol",
     "gpt-5.6-terra": "gpt-5.6-terra",
+    "gpt-6.1-sol": "gpt-6.1-sol",
+    "gpt-6-astra": "gpt-6-astra",
+    "gpt-6-sol": "gpt-6-sol",
+    "gpt-6-luna": "gpt-6-luna",
 }
+BUILTIN_MODELS = [
+    {"id": "gpt-6-astra", "name": "GPT-6 Astra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    {"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    {"id": "gpt-6-sol", "name": "GPT-6 Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    {"id": "gpt-6-luna", "name": "GPT-6 Luna", "efforts": ["none", "low", "medium", "high", "xhigh", "max", "ultra"]},
+    {"id": "gpt-5.6-sol", "name": "GPT-5.6 Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    {"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    {"id": "gpt-5.6-luna", "name": "GPT-5.6 Luna", "efforts": ["none", "low", "medium", "high", "xhigh", "max", "ultra"]},
+    {"id": "gpt-5.5", "name": "GPT-5.5", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+]
 RECOVERABLE_HTTP_STATUSES = {401, 408, 429, 500, 502, 503, 504}
 GROUP_BLOCKING_TASK_STATUSES = {"pending", "queued", "running", "waiting_recovery"}
 CONTROL_CODEX_HOME = Path(os.environ.get("CODEX_CONTROL_CODEX_HOME", "/root/.codex"))
@@ -127,12 +151,18 @@ class ControlPlane:
         self.manager = TaskManager(self.settings, self.store)
         self.manager.start_existing_watchers()
         self.ui_settings = load_ui_settings(self.settings)
+        self.manager._throughput_sched.set_max_concurrent(int(self.ui_settings["throughput_max_concurrent"]))
         self.local_folder_grants: set[Path] = set()
         self.mac_worker_upgrade_required = False
         self.manager._session_policy.stall_timeout_seconds = max(1.0, float(self.ui_settings.get("session_stall_timeout_seconds") or 300))
         if self.settings.mode == "local-win":
             self.manager._throughput_sched.set_beast_mode(True)
         self.platform_db = PlatformDatabase(self.settings.settings_file.parent / "platform.db")
+        self.codex_history = CodexHistory(self.platform_db, os.environ.get("CODEX_HISTORY_HOME", str(Path.home() / ".codex")))
+        self.storage = StorageManager()
+        self.automations = AutomationStore(self.settings.settings_file.parent / 'automations.db')
+        self._automation_retry_at = {}
+        self._automation_tick_at = 0.0
         self.platform_db.seed_users(self.ui_settings.get("users") if isinstance(self.ui_settings.get("users"), list) else DEFAULT_UI_SETTINGS["users"])
         self.platform_db.seed_groups(DEFAULT_GROUPS)
         self.platform_db.seed_alert_rules(DEFAULT_ALERT_RULES)
@@ -172,6 +202,134 @@ class ControlPlane:
         self._throughput_stop = threading.Event()
         self._start_throughput_scheduler()
         self._start_recovery_scheduler()
+        threading.Thread(target=self._schedule_loop, daemon=True).start()
+
+    def _schedule_loop(self):
+        while not self._scheduler_stop.wait(1):
+            try:
+                self._schedule_tick()
+            except Exception as exc:
+                # Test/temporary workspaces can disappear during teardown. Do
+                # not keep logging a SQLite open error after their data root is
+                # gone; a normal service keeps the scheduler alive for retries.
+                if self._scheduler_stop.is_set() or (not self.automations.path.parent.exists() and type(exc).__name__ == "OperationalError"):
+                    break
+                logging.exception("Schedule tick failed")
+
+    def _schedule_tick(self, now=None):
+        now = time.time() if now is None else now
+        for item in self.store.project_tasks():
+            if item['status'] not in {'pending','queued','running','waiting_recovery'}:
+                continue
+            metadata = item.get('metadata') or {}
+            deadlines = [float(v) for v in (metadata.get('stop_at'), (metadata.get('runtime') or {}).get('deadline_at')) if v]
+            if deadlines and now >= min(deadlines):
+                self.manager.stop_task(item['id'], reason='schedule_deadline')
+            elif item['status'] == 'pending' and metadata.get('launch_mode') == 'scheduled' and float(metadata.get('start_at') or 0) <= now:
+                try:
+                    owner = metadata.get('user') or {}
+                    with self.manager._admission_lock:
+                        if owner.get('role') != 'admin':
+                            maximum = int(group_policy(self,owner.get('group','default')).get('max_concurrent_tasks') or 1)
+                            running = sum(t['status'] in {'running','queued'} and task_owner(t) == owner.get('name') for t in self.store.project_tasks())
+                            if running >= maximum:
+                                raise ValueError('等待用户并发额度')
+                        self.manager.start_task(item['id'])
+                except (ValueError, ApiError) as exc:
+                    # Capacity may be temporarily exhausted; retry on the next tick.
+                    if (metadata.get('runtime') or {}).get('schedule_wait') != str(exc):
+                        self.store.patch_task(item['id'], metadata={'runtime': {'schedule_wait': str(exc)}})
+        self.automations.tick(self._dispatch_automation, now)
+        self._automation_tick_at = now
+
+    def _cancel_unstarted_automation(self, ident):
+        with self.manager._admission_lock:
+            for task in self.store.project_tasks():
+                if task['status'] == 'pending' and task.get('metadata', {}).get('automation_id') == ident:
+                    self.manager.stop_task(task['id'], reason='automation_edited')
+
+    def _automation_workspace(self, spec):
+        if self.settings.mode not in {'local', 'local-mac', 'local-win', 'simulator'} or (self.settings.mode == 'local' and self.settings.docker_mode_enabled):
+            raise ValueError('自动任务启动器需要本机 CLI 模式，或模拟预览模式')
+        roots = set(self.local_folder_grants)
+        if self.settings.mode == 'simulator':
+            roots.add(self.settings.workspace_root)
+        _, folder = resolve_local_folder(self.settings, spec['project_dir'], roots)
+        return {'project_dir': str(folder), 'control_dir': str(folder), 'exists': True, 'auto_create': False}
+
+    def _dispatch_automation(self, spec, run):
+        now = time.time()
+        if self._automation_retry_at.get(run['id'], 0) > now:
+            return
+        with self.manager._admission_lock:
+            tasks = self.store.project_tasks()
+            existing = next((t for t in tasks if t.get('metadata', {}).get('automation_run_id') == run['id']), None)
+            if existing and existing['status'] != 'pending':
+                self.automations.finish(run['id'], 'submitted', existing['id'], run.get('message', ''))
+                self._automation_retry_at.pop(run['id'], None)
+                return
+            try:
+                owner = next((u for u in self.platform_db.list_users() if u['name'] == spec['owner']), None)
+                if not owner or owner.get('role') != 'admin':
+                    raise ValueError('计划所有者已不存在或不再具有管理员权限')
+                workspace = self._automation_workspace(spec)
+                conflict = next((t for t in tasks if t['status'] in {'running', 'queued', 'waiting_recovery'}
+                    and (not existing or t['id'] != existing['id'])
+                    and (t.get('metadata', {}).get('automation_id') == spec['id']
+                         or project_identity((t.get('metadata', {}).get('workspace') or {}).get('project_dir', '')) == project_identity(spec['project_dir']))), None)
+                if conflict and (spec['avoid_overlap'] or spec['session_mode'] == 'continue'):
+                    if existing:
+                        self.manager.stop_task(existing['id'], reason='automation_overlap')
+                    self.automations.finish(run['id'], 'skipped', existing['id'] if existing else None, '同项目或同计划仍有任务未结束，本次跳过')
+                    self._automation_retry_at.pop(run['id'], None)
+                    return
+                if spec.get('end_at') and now > spec['end_at']:
+                    raise ValueError('计划已到结束时间')
+                expires = next_occurrence(spec, run.get('created_at', now))
+                if run['trigger'] == 'schedule' and expires and now >= expires:
+                    raise ValueError('等待执行已超过下一轮时间，本轮取消')
+                capacity = self.manager.capacity_status()
+                if capacity['available'] <= 0:
+                    self.automations.finish(run['id'], 'claimed', existing['id'] if existing else None, capacity['reason'])
+                    self._automation_retry_at[run['id']] = now + 15
+                    return
+                if existing:
+                    task = self.store.get_task(existing['id'])
+                else:
+                    data = {**spec, 'workspace': workspace, 'user': owner, 'managed': True,
+                        'command': 'codex exec --skip-git-repo-check',
+                        'auto_restart': False, 'auto_continue_goal': False, 'workbench': True,
+                        'launch_mode': 'draft', 'start_at': 0,
+                        'automation_id': spec['id'], 'automation_run_id': run['id']}
+                    if self.ui_settings.get('use_external_codex_config'):
+                        data['codex_config'] = {'enabled': True, 'source_path': self.ui_settings.get('external_codex_path'),
+                            'mount_path': self.ui_settings.get('codex_mount_path') or '/root/.codex'}
+                    if spec['session_mode'] == 'continue':
+                        previous = sorted([t for t in tasks if t.get('metadata', {}).get('automation_id') == spec['id']
+                            and t['status'] not in AUTOMATION_ACTIVE
+                            and not t.get('metadata', {}).get('deleted_at')
+                            and not t.get('metadata', {}).get('archived')
+                            and project_identity((t.get('metadata', {}).get('workspace') or {}).get('project_dir', '')) == project_identity(spec['project_dir'])],
+                            key=lambda t: (t['created_at'], t['id']), reverse=True)
+                        if previous:
+                            source = self.store.get_task(previous[0]['id'])
+                            session = resumable_session(source)
+                            if session:
+                                data.update(command=recovery_command(data['command'], session, windows=self.settings.mode == 'local-win'),
+                                    conversation_id=conversation_key(previous[0]), continued_from_task_id=source.id, continued_from_session_id=session)
+                    task = self.manager.create_task_record(data)
+                self.store.patch_task(task.id, metadata={'launch_mode': 'now'})
+                self.manager.start_task(task.id)
+                self.automations.finish(run['id'], 'submitted', task.id, run.get('message', ''))
+                self._automation_retry_at.pop(run['id'], None)
+            except Exception as exc:
+                # Keep the persisted task association even if startup failed. Never create a duplicate.
+                record = next((t for t in self.store.project_tasks() if t.get('metadata', {}).get('automation_run_id') == run['id']), None)
+                if record and record['status'] == 'pending':
+                    self.manager.stop_task(record['id'], reason='automation_start_failed')
+                self.automations.finish(run['id'], 'failed', record['id'] if record else None, str(exc))
+                self._automation_retry_at.pop(run['id'], None)
+                logging.exception('Automation dispatch failed: %s', spec['id'])
 
     def set_scheduler_mode(self, requested: str) -> str:
         mode = "beast" if str(requested).lower() == "beast" else "normal"
@@ -215,7 +373,7 @@ class ControlPlane:
             raise ApiError(HTTPStatus.NOT_FOUND, f"Mac Worker installer not found: {installer}")
         worker = self.mac_worker_status()
         worker_user = str(worker.get("worker_user") or "k8scodex-runner").strip()
-        controller_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+        controller_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or getpass.getuser()
         roots = local_folder_roots(self.settings)
         import_root = roots[0] if roots else Path.home() / "Desktop"
         command = " ".join(shlex.quote(value) for value in (str(installer), worker_user, controller_user, str(import_root)))
@@ -244,11 +402,11 @@ class ControlPlane:
         thread.start()
 
     def _throughput_loop(self) -> None:
-        while not self._throughput_stop.wait(float(self.ui_settings.get("throughput_probe_interval") or 5)):
+        while not self._throughput_stop.wait(max(1.0, float(self.ui_settings.get("throughput_probe_interval") or 5))):
             try:
                 self._throughput_tick()
-            except Exception as exc:
-                pass
+            except Exception:
+                logging.exception("Throughput scheduler tick failed")
 
     def _throughput_tick(self) -> None:
         """Auto-scale local container and native worker tasks."""
@@ -263,10 +421,11 @@ class ControlPlane:
         beast = self.settings.mode == "local-win" or bool(self.ui_settings.get("throughput_beast_mode", False))
         sched.set_beast_mode(beast)
         sched.set_max_concurrent(int(self.ui_settings.get("throughput_max_concurrent") or 8))
+        sched.set_min_concurrent(int(self.ui_settings.get("throughput_min_concurrent") or 1))
         # gather running and waiting tasks
         tasks = self.store.list_tasks(limit=500)
-        running = [t for t in tasks if t.get("status") in {"pending", "queued", "running"}]
-        scalable_statuses = {"pending", "queued"} if mode in {"local-mac", "local-win"} else {"pending", "queued", "waiting_recovery"}
+        running = [t for t in tasks if t.get("status") in {"queued", "running"}]
+        scalable_statuses = {"pending"} if mode in {"local-mac", "local-win"} else {"pending", "waiting_recovery"}
         running_count = len(running)
         # record throughput sample
         task_tokens = []
@@ -275,15 +434,21 @@ class ControlPlane:
             runtime = meta.get("runtime") if isinstance(meta.get("runtime"), dict) else {}
             task_tokens.append({"task_id": t.get("id"), "tokens": runtime.get("tokens", 0), "status": "running"})
         sched.record_sample(task_tokens)
-        # beast mode: start everything regardless
+        # Beast mode fills available capacity, but still respects its ceiling.
         if beast:
+            slots = max(0, sched.max_concurrent - running_count)
             for t in tasks:
+                if slots <= 0:
+                    break
                 if t.get("status") in scalable_statuses:
                     try:
                         self.manager.start_task(t["id"])
+                        slots -= 1
                     except Exception:
                         pass
             sched.state = "beast_pushing"
+            return
+        if not sched.should_start_more(running_count) and time.time() < sched.pause_until:
             return
         # ensure at least one task always running
         if self.ui_settings.get("local_keep_one_running", True) and running_count == 0:
@@ -493,9 +658,12 @@ class ControlPlane:
             if not bool(metadata.get("auto_restart", True)):
                 continue
             runtime = metadata.get("runtime") if isinstance(metadata.get("runtime"), dict) else {}
-            if limit > 0 and int(runtime.get("restart_count") or 0) >= limit:
+            task_limit = int(metadata.get("max_restart_attempts", limit))
+            if not runtime.get("goal_continuation_pending") and task_limit > 0 and int(runtime.get("error_retry_count", runtime.get("restart_count", 0)) or 0) >= task_limit:
+                self.store.patch_task(item["id"], metadata={"runtime": {"waiting_recovery":False,"recovery_exhausted":True,"finished_at":now}})
+                self.store.transition_task(item["id"], "failed", message="recoverable error retry limit reached")
                 continue
-            if not ignore_delay and float(runtime.get("next_retry_at") or 0) > now:
+            if (not ignore_delay or metadata.get("workbench")) and float(runtime.get("next_retry_at") or 0) > now:
                 continue
             try:
                 recovered.append(self.manager.start_task(str(item["id"])))
@@ -683,7 +851,7 @@ def load_ui_settings(settings: Settings) -> dict:
     payload["session_stall_timeout_seconds"] = settings.session_stall_timeout_seconds
     if settings.settings_file.exists():
         try:
-            loaded = json.loads(settings.settings_file.read_text(encoding="utf-8"))
+            loaded = json.loads(settings.settings_file.read_text(encoding="utf-8-sig"))
             if isinstance(loaded, dict):
                 payload.update(loaded)
                 if str(loaded.get("default_command") or "") in LEGACY_DEFAULT_COMMANDS:
@@ -705,8 +873,14 @@ def load_ui_settings(settings: Settings) -> dict:
 
 
 def save_ui_settings(settings: Settings, payload: dict) -> dict:
-    merged = dict(DEFAULT_UI_SETTINGS)
-    merged["default_command"] = settings.default_command
+    # A partial update must not reset unrelated preferences. Serialize the
+    # read/merge/replace transaction so concurrent requests cannot lose fields.
+    with SETTINGS_LOCK:
+        return _save_ui_settings(settings, payload)
+
+
+def _save_ui_settings(settings: Settings, payload: dict) -> dict:
+    merged = load_ui_settings(settings)
     for key in DEFAULT_UI_SETTINGS:
         if key in payload:
             merged[key] = payload[key]
@@ -722,10 +896,29 @@ def save_ui_settings(settings: Settings, payload: dict) -> dict:
         merged["throughput_beast_mode"] = True
         merged["auto_recover_enabled"] = True
         merged["throughput_scheduler_enabled"] = True
+    for key, minimum in (("throughput_max_concurrent", 1), ("throughput_min_concurrent", 1),
+                         ("throughput_probe_interval", 1), ("recovery_max_window", 1),
+                         ("recover_delay_seconds", 0), ("recovery_confirm_seconds", 1),
+                         ("recovery_backoff_seconds", 0), ("session_stall_timeout_seconds", 1)):
+        value = merged[key]
+        try:
+            number = int(value)
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError(f"{key} must be an integer >= {minimum}") from None
+        if isinstance(value, bool) or number < minimum or (isinstance(value, float) and value != number):
+            raise ValueError(f"{key} must be an integer >= {minimum}")
+        merged[key] = number
+    if merged["throughput_min_concurrent"] > merged["throughput_max_concurrent"]:
+        raise ValueError("throughput_min_concurrent must not exceed throughput_max_concurrent")
     settings.settings_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = settings.settings_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(settings.settings_file)
+    fd, filename = tempfile.mkstemp(prefix=".settings.", suffix=".json", dir=settings.settings_file.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(merged, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(filename, settings.settings_file)
+    finally:
+        Path(filename).unlink(missing_ok=True)
     return merged
 
 
@@ -1059,7 +1252,7 @@ def load_codex_api_config(codex_path: Path, model: str) -> dict:
     }
     if config_file.exists():
         try:
-            config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+            config = tomllib.loads(config_file.read_text(encoding="utf-8-sig"))
             payload["provider"] = str(config.get("model_provider") or payload["provider"])
             providers = config.get("model_providers") if isinstance(config.get("model_providers"), dict) else {}
             provider_config = providers.get(payload["provider"]) if isinstance(providers.get(payload["provider"]), dict) else {}
@@ -1068,7 +1261,7 @@ def load_codex_api_config(codex_path: Path, model: str) -> dict:
             payload["config_error"] = str(exc)
     if auth_file.exists():
         try:
-            auth = json.loads(auth_file.read_text(encoding="utf-8"))
+            auth = json.loads(auth_file.read_text(encoding="utf-8-sig"))
             if isinstance(auth, dict):
                 payload["api_key"] = str(auth.get("OPENAI_API_KEY") or auth.get("api_key") or payload["api_key"])
         except (json.JSONDecodeError, OSError) as exc:
@@ -1535,7 +1728,7 @@ def collect_disk_io_metrics(control: ControlPlane) -> dict:
     if not path.exists():
         return {"read_bytes": 0, "write_bytes": 0, "read_bytes_per_sec": 0, "write_bytes_per_sec": 0, "devices": [], "error": "diskstats unavailable"}
     try:
-        parsed = parse_proc_diskstats(path.read_text(encoding="utf-8"))
+        parsed = parse_proc_diskstats(path.read_text(encoding="utf-8-sig"))
     except OSError as exc:
         return {"read_bytes": 0, "write_bytes": 0, "read_bytes_per_sec": 0, "write_bytes_per_sec": 0, "devices": [], "error": str(exc)}
     now = time.time()
@@ -1554,21 +1747,21 @@ def collect_disk_metrics(control: ControlPlane) -> dict:
     paths = {
         "data": control.settings.data_dir,
         "workspace": control.settings.workspace_host_root or control.settings.workspace_root,
-        "root": Path("/"),
+        "root": Path(control.settings.data_dir.resolve().anchor),
     }
     result = {}
     for name, path in paths.items():
         try:
             usage = shutil.disk_usage(path)
-            stat = os.statvfs(path)
+            stat = os.statvfs(path) if hasattr(os, "statvfs") else None
             result[name] = {
                 "path": str(path),
                 "total_bytes": usage.total,
                 "used_bytes": usage.used,
                 "free_bytes": usage.free,
                 "free_ratio": round(usage.free / usage.total, 4) if usage.total else 0.0,
-                "inode_free": stat.f_favail,
-                "inode_total": stat.f_files,
+                "inode_free": stat.f_favail if stat else None,
+                "inode_total": stat.f_files if stat else None,
             }
         except OSError as exc:
             result[name] = {"path": str(path), "error": str(exc)}
@@ -1738,13 +1931,199 @@ def make_handler(control: ControlPlane):
         def _api(self, method: str, path: str, query: dict[str, list[str]]) -> dict:
             parts = [part for part in path.split("/") if part]
             ctx = user_context(self.headers, control.ui_settings)
+            history_access = bool(ctx['is_admin'] and ipaddress.ip_address(self.client_address[0]).is_loopback)
+            if path == '/api/automations' or path.startswith('/api/automations/'):
+                if not history_access:
+                    raise ApiError(HTTPStatus.FORBIDDEN, '自动任务仅允许本机管理员管理')
+                if path == '/api/automations/folders' and method == 'GET':
+                    roots = set(control.local_folder_grants)
+                    if control.settings.mode == 'simulator':
+                        roots.add(control.settings.workspace_root)
+                    return list_local_folders(control.settings, (query.get('path') or [''])[0], roots)
+                if path == '/api/automations/options' and method == 'GET':
+                    registered = control.platform_db.list_projects(ctx['name']) + control.codex_history.status().get('projects', [])
+                    projects = {p['path']: {'path': p['path'], 'name': p['name']} for p in registered if p.get('path')}
+                    for task in control.store.project_tasks():
+                        folder = (task.get('metadata', {}).get('workspace') or {}).get('project_dir')
+                        if folder:
+                            projects.setdefault(folder, {'path': folder, 'name': project_label(folder)})
+                    models = [dict(model) for model in BUILTIN_MODELS]
+                    home = Path(control.ui_settings.get('external_codex_path') or Path.home() / '.codex') if control.ui_settings.get('use_external_codex_config') else Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
+                    cache = home / 'models_cache.json'
+                    try:
+                        if cache.stat().st_size <= 4 * 1024 * 1024:
+                            for model in json.loads(cache.read_text(encoding='utf-8')).get('models', []):
+                                if not isinstance(model, dict) or not model.get('slug') or model.get('visibility') == 'hide':
+                                    continue
+                                levels = [r['effort'] for r in model.get('supported_reasoning_levels', []) if isinstance(r, dict) and r.get('effort')]
+                                if not any(item['id'] == model['slug'] for item in models):
+                                    models.append({'id': model['slug'], 'name': model.get('display_name') or model['slug'], 'efforts': levels})
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        pass
+                    return {'projects': list(projects.values()), 'models': models, 'default_model': control.ui_settings.get('default_model', 'gpt-6-astra'),
+                        'default_effort': control.ui_settings.get('default_reasoning_effort', 'high')}
+                if path == '/api/automations/preview' and method == 'POST':
+                    spec = normalize_automation(self._read_json())
+                    at, upcoming = time.time(), []
+                    for _ in range(6):
+                        at = next_occurrence(spec, at)
+                        if at is None:
+                            break
+                        upcoming.append(at)
+                    return {'upcoming': upcoming}
+                if path == '/api/automations' and method == 'GET':
+                    tasks = {t['id']: t for t in control.store.project_tasks()}
+                    runs = control.automations.runs(ctx['name'])
+                    for run in runs:
+                        run['title'] = json.loads(run.pop('spec'))['title']
+                        task = tasks.get(run.get('task_id'))
+                        run['status'] = task['status'] if task and run['state'] == 'submitted' else run['state']
+                        run['session_id'] = task.get('session_id') if task else None
+                        if task and task['status'] == 'failed' and not run['message']:
+                            run['message'] = str(task.get('last_error_message') or task.get('last_error_code') or 'CLI 执行失败，打开会话查看完整输出')[:2000]
+                    start = automation_number((query.get('start') or [time.time()])[0], '日历开始')
+                    end = automation_number((query.get('end') or [start + 42 * 86400])[0], '日历结束')
+                    return {'automations': control.automations.list(ctx['name']), 'runs': runs,
+                        'events': control.automations.calendar(ctx['name'], start, end),
+                        'scheduler': {'last_tick_at': control._automation_tick_at, 'mode': control.settings.mode, 'server_time': time.time()}}
+                if path == '/api/automations/batch' and method == 'POST':
+                    items = self._read_json().get('items')
+                    if not isinstance(items, list) or not 1 <= len(items) <= 12:
+                        raise ValueError('一次可创建 1–12 个接力任务')
+                    prepared = []
+                    for item in items:
+                        spec = normalize_automation(item)
+                        spec['project_dir'] = control._automation_workspace(spec)['project_dir']
+                        prepared.append(spec)
+                    return {'automations': control.automations.create_batch(ctx['name'], prepared)}
+                if path == '/api/automations' and method == 'POST':
+                    spec = normalize_automation(self._read_json())
+                    spec['project_dir'] = control._automation_workspace(spec)['project_dir']
+                    return {'automation': control.automations.save(ctx['name'], spec)}
+                if len(parts) == 3:
+                    if method == 'PATCH':
+                        with control.automations.lock:
+                            current = control.automations.get(ctx['name'], parts[2])
+                            spec = normalize_automation(self._read_json(), current)
+                            spec['project_dir'] = control._automation_workspace(spec)['project_dir']
+                            result = control.automations.save(ctx['name'], spec, parts[2])
+                            control._cancel_unstarted_automation(parts[2])
+                            return {'automation': result}
+                    if method == 'DELETE':
+                        with control.automations.lock:
+                            control.automations.archive(ctx['name'], parts[2])
+                            control._cancel_unstarted_automation(parts[2])
+                        return {'archived': True}
+                if len(parts) == 4 and parts[3] == 'run' and method == 'POST':
+                    return {'run': control.automations.manual(ctx['name'], parts[2], control._dispatch_automation)}
+                raise ApiError(HTTPStatus.NOT_FOUND, '未知自动任务接口')
             if path == "/api/health":
                 payload = {"ok": True, "mode": control.settings.mode, "namespace": control.settings.namespace}
                 if control.settings.mode == "local-mac":
                     payload["mac_worker"] = control.mac_worker_status()
                 return payload
+            if path == "/api/workbench" and method == "GET":
+                tasks = [task for task in control.store.project_tasks() if can_access_task(task, ctx)]
+                registered = control.platform_db.list_projects(ctx['name'])
+                history = control.codex_history.status() if history_access else {}
+                if history_access:
+                    tasks += control.codex_history.tasks(ctx['name'])
+                    registered = history.get('projects', []) + registered
+                payload = {"projects": build_workbench(tasks, registered, (query.get('scope') or ['active'])[0]), "history": history, "history_access": history_access}
+                revision = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:20]
+                if (query.get('revision') or [''])[0] == revision:
+                    return {'unchanged': True, 'revision': revision}
+                return {**payload, 'revision': revision}
+            if path.startswith('/api/codex-history'):
+                if not history_access:
+                    raise ApiError(HTTPStatus.FORBIDDEN, '本机历史仅允许通过回环地址访问的管理员读取')
+                if path == '/api/codex-history/sync' and method == 'POST':
+                    return control.codex_history.sync()
+                if path == '/api/codex-history/status' and method == 'GET':
+                    return control.codex_history.status()
+                if len(parts) == 4 and parts[3] == 'page' and method == 'GET':
+                    return control.codex_history.page(ctx['name'], parts[2], (query.get('cursor') or [''])[0])
+                if len(parts) == 4 and parts[3] == 'organize' and method == 'PATCH':
+                    return {'task': control.codex_history.organize(ctx['name'], parts[2], self._read_json())}
+                raise ApiError(HTTPStatus.NOT_FOUND, '未知历史接口')
+            if path.startswith('/api/storage'):
+                if not history_access:
+                    raise ApiError(HTTPStatus.FORBIDDEN, '本机存储仅允许通过回环地址访问的管理员管理')
+                registered = control.platform_db.list_projects(ctx['name']) + control.codex_history.status().get('projects', [])
+                paths = {str(Path(p['path']).expanduser().resolve()): p['name'] for p in registered if p.get('path')}
+                for task in control.store.project_tasks():
+                    folder = (task.get('metadata', {}).get('workspace') or {}).get('project_dir')
+                    if folder:
+                        paths[str(Path(folder).expanduser().resolve())] = project_label(folder)
+                protected = {str(control.codex_history.home): 'Codex App 历史与配置', str(control.settings.data_dir.resolve()): '工作台数据'}
+                if path == '/api/storage' and method == 'GET':
+                    return {'locations': [{'path': p, 'name': n, 'protected': p in protected} for p, n in {**paths, **protected}.items()]}
+                if path == '/api/storage/scan' and method == 'POST':
+                    folder = str(Path(str(self._read_json().get('path') or '')).expanduser().resolve())
+                    if folder not in paths and folder not in protected:
+                        raise ValueError('只能扫描已登记的项目或数据目录')
+                    cleanup = folder in paths and not any(Path(folder).is_relative_to(p) or Path(p).is_relative_to(folder) for p in protected)
+                    return control.storage.scan(folder, allow_cleanup=cleanup)
+                if path == '/api/storage/trash' and method == 'POST':
+                    data = self._read_json()
+                    with control.manager._admission_lock:
+                        active_paths = [(t.get('metadata', {}).get('workspace') or {}).get('project_dir') for t in control.store.project_tasks() if t['status'] in {'running', 'queued', 'pending', 'waiting_recovery'}]
+                        return control.storage.trash(str(data.get('plan_id') or ''), data.get('paths'), active_paths=[p for p in active_paths if p])
+                raise ApiError(HTTPStatus.NOT_FOUND, '未知存储接口')
+            if path == "/api/projects" and method == "POST":
+                data = self._read_json()
+                requested = str(data.get("path") or "").strip()
+                if not requested:
+                    raise ValueError("请输入项目目录")
+                create = bool(data.get('create', False))
+                if ctx.get("is_admin") and control.settings.mode in {"local", "local-mac", "local-win"}:
+                    if create and not Path(requested).expanduser().exists():
+                        candidate = Path(requested).expanduser().resolve()
+                        resolve_local_folder(control.settings, str(candidate.parent), control.local_folder_grants)
+                        candidate.mkdir(exist_ok=True)
+
+                    _, folder = resolve_local_folder(control.settings, requested, control.local_folder_grants)
+                    path_value = str(folder)
+                else:
+                    workspace = resolve_workspace(control.settings, {"workspace": {"project_dir": requested, "auto_create": create}}, control.ui_settings, ctx, group=group_policy(control, ctx.get('group', 'default')))
+                    path_value = workspace['project_dir']
+                return {"project": control.platform_db.save_project(ctx['name'], path_value, project_label(path_value))}
+            if path == "/api/projects" and method == "GET":
+                projects = {}
+                for task in control.store.project_tasks():
+                    if not can_access_task(task, ctx):
+                        continue
+                    workspace = task.get("metadata", {}).get("workspace") or {}
+                    key = str(workspace.get("project_dir") or "")
+                    project = projects.setdefault(project_identity(key), {"path": key, "name": project_label(key) if key else "未归类项目", "total": 0, "running": 0, "updated_at": ""})
+                    project["total"] += 1
+                    project["running"] += task["status"] in {"running", "queued"}
+                    project["updated_at"] = max(project["updated_at"], task["updated_at"])
+                return {"projects": sorted(projects.values(), key=lambda item: item["updated_at"], reverse=True)}
+            if path == "/api/project-sessions" and method == "GET":
+                project = (query.get("project") or [""])[0]
+                offset = max(0, int((query.get("offset") or ["0"])[0]))
+                tasks = [task for task in control.store.project_tasks() if can_access_task(task, ctx)
+                         and project_identity(str((task.get("metadata", {}).get("workspace") or {}).get("project_dir") or "")) == project_identity(project)]
+                search = (query.get("q") or [""])[0].casefold()
+                if search:
+                    tasks = [task for task in tasks if search in (task["title"] + " " + task["prompt"]).casefold()]
+                tasks.sort(key=lambda task: task["updated_at"], reverse=True)
+                return {"tasks": tasks[offset:offset+50], "total": len(tasks), "offset": offset}
+            if path == "/api/prompts" and method == "GET":
+                return {"prompts": control.platform_db.list_prompts(ctx["name"])}
+            if path == "/api/prompts" and method == "POST":
+                return {"prompt": control.platform_db.save_prompt(ctx["name"], self._read_json())}
+            if len(parts) == 3 and parts[:2] == ["api", "prompts"]:
+                if method == "PATCH":
+                    return {"prompt": control.platform_db.save_prompt(ctx["name"], self._read_json(), parts[2])}
+                if method == "DELETE":
+                    return {"archived": control.platform_db.archive_prompt(ctx["name"], parts[2])}
+            if path == "/api/capacity" and method == "GET":
+                return control.manager.capacity_status()
             if path == "/api/config":
                 return {
+                    "windows_terminal_available": windows_terminal_available(),
                     "mode": control.settings.mode,
                     "host": control.settings.host,
                     "port": control.settings.port,
@@ -1782,6 +2161,7 @@ def make_handler(control: ControlPlane):
                 if not ctx.get("is_admin"):
                     raise ApiError(HTTPStatus.FORBIDDEN, "only admins can change platform settings")
                 control.ui_settings = save_ui_settings(control.settings, self._read_json())
+                control.manager._throughput_sched.set_max_concurrent(int(control.ui_settings["throughput_max_concurrent"]))
                 control.manager._session_policy.stall_timeout_seconds = max(1.0, float(control.ui_settings.get("session_stall_timeout_seconds") or 300))
                 control.manager._throughput_sched.set_beast_mode(bool(control.ui_settings.get("throughput_beast_mode")))
                 return {"settings": control.ui_settings}
@@ -1980,21 +2360,23 @@ def make_handler(control: ControlPlane):
                     "throughput": control.throughput_status(),
                 }
             if path == "/api/throughput/beast" and method == "POST":
+                if not ctx.get("is_admin"):
+                    raise ApiError(HTTPStatus.FORBIDDEN, "only admins can change throughput settings")
                 body = self._read_json()
-                control.ui_settings["throughput_beast_mode"] = bool(body.get("enabled"))
-                save_ui_settings(control.settings, control.ui_settings)
+                control.ui_settings = save_ui_settings(control.settings, {"throughput_beast_mode": bool(body.get("enabled"))})
                 control.manager._throughput_sched.set_beast_mode(bool(body.get("enabled")))
                 return control.throughput_status()
             if path == "/api/throughput/config" and method == "POST":
+                if not ctx.get("is_admin"):
+                    raise ApiError(HTTPStatus.FORBIDDEN, "only admins can change throughput settings")
                 body = self._read_json()
-                for key in ("throughput_max_concurrent", "throughput_min_concurrent", "throughput_probe_interval"):
-                    if key in body:
-                        control.ui_settings[key] = int(body[key])
-                for key in ("throughput_scheduler_enabled", "local_docker_mode", "local_keep_one_running"):
-                    if key in body:
-                        control.ui_settings[key] = bool(body[key])
-                save_ui_settings(control.settings, control.ui_settings)
-                control.manager._throughput_sched.set_max_concurrent(int(control.ui_settings.get("throughput_max_concurrent") or 8))
+                changes = {key: body[key] for key in (
+                    "throughput_max_concurrent", "throughput_min_concurrent", "throughput_probe_interval",
+                    "throughput_scheduler_enabled", "local_docker_mode", "local_keep_one_running",
+                ) if key in body}
+                control.ui_settings = save_ui_settings(control.settings, changes)
+                control.manager._throughput_sched.set_max_concurrent(control.ui_settings["throughput_max_concurrent"])
+                control.manager._throughput_sched.set_min_concurrent(control.ui_settings["throughput_min_concurrent"])
                 return control.throughput_status()
             if path == "/api/audit":
                 limit = int((query.get("limit") or ["200"])[0])
@@ -2016,7 +2398,12 @@ def make_handler(control: ControlPlane):
                 body = self._read_json()
                 root, folder = resolve_local_folder(control.settings, str(body.get("project_dir") or ""), control.local_folder_grants)
                 session_mode = "new" if str(body.get("session_mode") or "latest").lower() == "new" else "latest"
-                prompt = str(body.get("prompt") or "").strip() if session_mode == "new" else "/resume"
+                # latest imports resume the continuous goal loop; plain /resume exits after one turn
+                # when the local session already finished a turn and does not auto-continue.
+                if session_mode == "new":
+                    prompt = str(body.get("prompt") or "").strip()
+                else:
+                    prompt = str(body.get("prompt") or "/goal resume").strip() or "/goal resume"
                 if session_mode == "new" and not prompt:
                     raise ApiError(HTTPStatus.BAD_REQUEST, "prompt is required when creating a new local session")
                 if control.settings.mode == "local-mac":
@@ -2029,9 +2416,9 @@ def make_handler(control: ControlPlane):
                 command_source = str(control.ui_settings.get("default_command") or control.settings.default_command)
                 command = command_source
                 if session_mode == "latest":
-                    command = recovery_command(command_source)
+                    command = recovery_command(command_source, windows=control.settings.mode == "local-win")
                     if "--last" not in command:
-                        command = recovery_command("codex exec")
+                        command = recovery_command("codex exec", windows=control.settings.mode == "local-win")
                 task_owner_payload = user_payload(ctx)
                 require_group_capacity(control, task_owner_payload, ctx, action="import_local")
                 recover_delay = control.ui_settings.get("recover_delay_seconds")
@@ -2045,7 +2432,12 @@ def make_handler(control: ControlPlane):
                     "managed": True,
                     "auto_restart": bool(control.ui_settings.get("auto_recover_enabled", True)),
                     "recover_delay_seconds": int(60 if recover_delay in (None, "") else recover_delay),
-                    "resume_command": "/resume" if session_mode == "latest" else str(body.get("resume_command") or "/resume"),
+                    "resume_command": (
+                        str(body.get("resume_command") or "/goal resume")
+                        if session_mode == "latest"
+                        else str(body.get("resume_command") or "/resume")
+                    ),
+                    "auto_continue_goal": True if session_mode == "latest" else bool(body.get("auto_continue_goal", False)),
                     "workspace": {
                         "project_dir": str(folder),
                         "control_dir": str(folder),
@@ -2068,6 +2460,8 @@ def make_handler(control: ControlPlane):
                 return {"task": task.to_dict(), "resume_latest": session_mode == "latest", "session_mode": session_mode}
             if path == "/api/tasks" and method == "POST":
                 data = self._read_json()
+                data.pop("conversation_id", None)
+                data.update(control_policy({key: data[key] for key in ("goal", "auto_continue_goal", "auto_restart", "max_restart_attempts", "recover_delay_seconds", "start_at", "stop_at", "run_for_seconds") if key in data}))
                 data["model"] = str(data.get("model") or control.ui_settings.get("default_model") or "5.5")
                 data["reasoning_effort"] = str(data.get("reasoning_effort") or control.ui_settings.get("default_reasoning_effort") or "high")
                 data["fast_mode"] = bool(data.get("fast_mode", control.ui_settings.get("default_fast_mode", False)))
@@ -2075,9 +2469,16 @@ def make_handler(control: ControlPlane):
                 data["auto_restart"] = bool(data.get("auto_restart", control.ui_settings.get("auto_recover_enabled", True)))
                 data["user"] = task_owner_from_payload(data, ctx)
                 recover_delay = control.ui_settings.get("recover_delay_seconds")
-                data["recover_delay_seconds"] = int(60 if recover_delay in (None, "") else recover_delay)
+                data["recover_delay_seconds"] = int(data.get("recover_delay_seconds", 60 if recover_delay in (None, "") else recover_delay))
                 owner_group = group_policy(control, str(data["user"].get("group") or ctx.get("group") or "default"))
-                data["workspace"] = resolve_workspace(control.settings, data, control.ui_settings, ctx, group=owner_group)
+                requested = str((data.get("workspace") or {}).get("project_dir") or "")
+                native = control.settings.mode in {"local-mac", "local-win"} or (control.settings.mode == "local" and not control.settings.docker_mode_enabled)
+                registered = {project_identity(p['path']) for p in control.platform_db.list_projects(ctx['name'])}
+                if native and ctx.get("is_admin") and project_identity(requested) in registered:
+                    _, folder = resolve_local_folder(control.settings, requested, control.local_folder_grants)
+                    data['workspace'] = {'project_dir': str(folder), 'control_dir': str(folder), 'exists': True, 'auto_create': False}
+                else:
+                    data["workspace"] = resolve_workspace(control.settings, data, control.ui_settings, ctx, group=owner_group)
                 git_account = resolve_task_git_account(control, data, ctx)
                 if git_account:
                     data["git_account"] = git_account
@@ -2089,6 +2490,9 @@ def make_handler(control: ControlPlane):
                         "source_path": control.ui_settings.get("external_codex_path"),
                         "mount_path": control.ui_settings.get("codex_mount_path") or "/root/.codex",
                     }
+                if float(data.get("start_at") or 0) > time.time():
+                    data["launch_mode"] = "scheduled"
+                    data["start_immediately"] = False
                 if data.get("start_immediately") is False:
                     task = control.manager.create_task_record(data)
                     control.platform_db.add_audit(ctx["name"], "task.create", "task", task.id, "created task without starting", {"owner": data["user"].get("name")})
@@ -2136,46 +2540,158 @@ def make_handler(control: ControlPlane):
                     deleted = control.store.delete_task(task_id)
                     control.platform_db.add_audit(ctx["name"], "task.delete", "task", task_id, "deleted task", {"title": deleted.title})
                     return {"deleted": True, "task": deleted.to_dict(include_events=False)}
+                if len(parts) == 4 and parts[3] == "terminal" and method == "GET":
+                    task = control.store.get_task(task_id)
+                    require_task_access(task, ctx)
+                    cursor = int((query.get("cursor") or ["0"])[0])
+                    epoch = (query.get("epoch") or [""])[0]
+                    if control.settings.mode == "local-mac":
+                        result = control.manager._mac_worker.terminal(task_id, cursor, epoch)
+                    else:
+                        from .terminal_runtime import terminal_hub
+                        result = terminal_hub.read(task_id, cursor, epoch)
+                    return {**result, "status": task.status, "title": task.title}
+                if len(parts) == 4 and parts[3] == "stream" and method == "GET":
+                    require_task_access(control.store.get_task(task_id), ctx)
+                    return control.store.read_stream(task_id, (query.get("cursor") or [""])[0])
                 if len(parts) == 4 and parts[3] == "logs" and method == "GET":
                     task = control.store.get_task(task_id)
                     require_task_access(task, ctx)
                     return {"events": [event.to_dict() for event in task.events]}
+                if len(parts) == 4 and parts[3] == 'organize' and method in {'PATCH','DELETE'}:
+                    with control.manager._admission_lock:
+                        source = control.store.get_task(task_id)
+                        require_task_access(source, ctx)
+                        key = conversation_key(source.to_dict())
+                        group = [t for t in control.store.project_tasks() if conversation_key(t) == key and can_access_task(t, ctx)]
+                        data = self._read_json()
+                        if any(t['status'] in {'running','queued','waiting_recovery','pending'} for t in group):
+                            raise ApiError(HTTPStatus.CONFLICT, '请先停止任务或取消预约，再整理会话')
+                        metadata = {}
+                        if method == 'DELETE':
+                            metadata['deleted_at'] = time.time()
+                        if data.get('restore'):
+                            metadata.update(deleted_at=0, archived=False)
+                        if 'archived' in data:
+                            metadata['archived'] = bool(data['archived'])
+                        if 'project' in data:
+                            target = project_identity(str(data['project']))
+                            registered = {project_identity(p['path']) for p in control.platform_db.list_projects(ctx['name'])}
+                            if target not in registered:
+                                raise ValueError('请先添加目标项目文件夹')
+                            # Revalidate filesystem location, never move project files.
+                            if ctx.get('is_admin') and control.settings.mode in {'local','local-mac','local-win'}:
+                                resolve_local_folder(control.settings, target, control.local_folder_grants)
+                            else:
+                                resolve_workspace(control.settings, {'workspace': {'project_dir':target,'auto_create':False}}, control.ui_settings, ctx, group=group_policy(control,ctx.get('group','default')))
+                            metadata['conversation_project'] = target
+                        title = str(data['title']).strip()[:200] if 'title' in data else None
+                        if title == '':
+                            raise ValueError('会话名称不能为空')
+                        for turn in group:
+                            control.store.update_task_fields(turn['id'], title=title, metadata=metadata, message='conversation organized')
+                        control.platform_db.add_audit(ctx['name'],'conversation.organize','task',task_id,'updated conversation',{'fields':list(data),'deleted':method=='DELETE'})
+                        return {'ok':True, 'task':control.store.get_task(task_id).to_dict()}
+                if len(parts) == 4 and parts[3] == 'prompt' and method == 'PATCH':
+                    with control.manager._admission_lock:
+                        task = control.store.get_task(task_id)
+                        require_task_access(task,ctx)
+                        if task.status != 'pending':
+                            raise ApiError(HTTPStatus.CONFLICT, '已执行的提示词保留为记录；请复用到输入框后继续会话')
+                        data=self._read_json()
+                        prompt=str(data.get('prompt') or '').strip()
+                        if not prompt: raise ValueError('提示词不能为空')
+                        updated=control.store.update_task_fields(task_id,prompt=prompt,message='pending prompt edited')
+                        return {'task':updated.to_dict()}
+                if len(parts) == 4 and parts[3] == "control" and method == "PATCH":
+                    with control.manager._admission_lock:
+                        task = control.store.get_task(task_id)
+                        require_task_access(task, ctx)
+                        data = self._read_json()
+                        policy = control_policy(data, {key: task.metadata.get(key) for key in ('goal','auto_restart','auto_continue_goal','recover_delay_seconds','max_restart_attempts','start_at','stop_at','run_for_seconds') if key in task.metadata})
+                        if task.metadata.get('terminal_mode') and (policy.get('auto_restart') or policy.get('auto_continue_goal')):
+                            raise ValueError('交互终端请手动重建；自动管控适用于标准 CLI 会话')
+                        if 'goal' in policy:
+                            policy['resume_command'] = '/goal resume' if policy['goal'] else '/resume'
+                        if task.status == 'pending':
+                            policy['launch_mode'] = 'scheduled' if policy.get('start_at') else task.metadata.get('launch_mode', 'now')
+                        if task.status in {'running','waiting_recovery'} and 'run_for_seconds' in policy:
+                            first = (task.metadata.get('runtime') or {}).get('first_started_at') or (task.metadata.get('runtime') or {}).get('started_at') or time.time()
+                            policy['runtime'] = {'deadline_at': first+policy['run_for_seconds'] if policy['run_for_seconds'] else 0, 'first_started_at': first}
+                        if 'model' in data or 'reasoning_effort' in data:
+                            control.manager.configure_pending_execution(task_id, data)
+                        updated = control.store.patch_task(task_id, metadata=policy)
+                        control.platform_db.add_audit(ctx['name'], 'task.control', 'task', task_id, 'updated goal and recovery policy')
+                        return {'task': updated.to_dict()}
+                if len(parts) == 4 and parts[3] == "conversation" and method == "GET":
+                    task = control.store.get_task(task_id)
+                    require_task_access(task, ctx)
+                    key = conversation_key(task.to_dict())
+                    turns = sorted([t for t in control.store.project_tasks() if can_access_task(t, ctx) and conversation_key(t) == key], key=lambda t: (t['created_at'], t['id']))
+                    return {'turns': turns, 'can_resume': bool(resumable_session(task))}
                 if len(parts) == 4 and parts[3] == "continue" and method == "POST":
-                    source = control.store.get_task(task_id)
-                    require_task_access(source, ctx)
-                    data = self._read_json()
-                    prompt = str(data.get("prompt") or "").strip()
-                    if not prompt:
-                        raise ApiError(HTTPStatus.BAD_REQUEST, "prompt is required")
-                    if not source.session_id:
-                        raise ApiError(HTTPStatus.CONFLICT, "task has no resumable session")
-                    source_owner = source.metadata.get("user") if isinstance(source.metadata.get("user"), dict) else user_payload(ctx)
-                    require_group_capacity(control, source_owner, ctx, action="continue")
-                    follow_up = {
-                        "title": str(data.get("title") or f"{source.title} · 继续"),
-                        "prompt": prompt,
-                        "command": recovery_command(str(source.metadata.get("command") or control.settings.default_command), source.session_id),
-                        "model": source.metadata.get("model") or control.ui_settings.get("default_model") or "5.5",
-                        "reasoning_effort": source.metadata.get("reasoning_effort") or control.ui_settings.get("default_reasoning_effort") or "high",
-                        "fast_mode": bool(source.metadata.get("fast_mode", control.ui_settings.get("default_fast_mode", False))),
-                        "managed": True,
-                        "auto_restart": bool(source.metadata.get("auto_restart", True)),
-                        "recover_delay_seconds": source.metadata.get("recover_delay_seconds", 60),
-                        "resume_command": "/resume",
-                        "workspace": dict(source.metadata.get("workspace") or {}),
-                        "network": dict(source.metadata.get("network") or {}),
-                        "node": dict(source.metadata.get("node") or {}),
-                        "codex_config": dict(source.metadata.get("codex_config") or {}),
-                        "git_account": dict(source.metadata.get("git_account") or {}),
-                        "user": dict(source_owner),
-                        "cpu_limit": source.metadata.get("cpu_limit") or "1000m",
-                        "memory_limit": source.metadata.get("memory_limit") or "1Gi",
-                        "continued_from_task_id": source.id,
-                        "continued_from_session_id": source.session_id,
-                    }
-                    continued = control.manager.create_and_start(follow_up)
-                    control.platform_db.add_audit(ctx["name"], "task.continue", "task", continued.id, "continued task session", {"source_task_id": source.id})
-                    return {"task": continued.to_dict(), "source_task_id": source.id}
+                    with control.manager._admission_lock:
+                        source = control.store.get_task(task_id)
+                        require_task_access(source, ctx)
+                        data = self._read_json()
+                        prompt = str(data.get("prompt") or "").strip()
+                        if not prompt:
+                            raise ApiError(HTTPStatus.BAD_REQUEST, "prompt is required")
+                        if source.metadata.get("archived") or source.metadata.get("deleted_at"):
+                            raise ApiError(HTTPStatus.CONFLICT, "请先恢复会话，再继续")
+                        key = conversation_key(source.to_dict())
+                        turns = [t for t in control.store.project_tasks() if conversation_key(t) == key]
+                        if any(t['status'] in {'running','queued','waiting_recovery','pending'} for t in turns):
+                            raise ApiError(HTTPStatus.CONFLICT, "请先停止当前执行或等待本轮结束")
+                        latest = max(turns, key=lambda t:(t['created_at'],t['id']))
+                        if latest['id'] != source.id:
+                            raise ApiError(HTTPStatus.CONFLICT, "会话已有更新，请刷新后继续")
+                        source_owner = source.metadata.get("user") if isinstance(source.metadata.get("user"), dict) else user_payload(ctx)
+                        require_group_capacity(control, source_owner, ctx, action="continue")
+                        follow_up = {
+                            "title": str(data.get("title") or source.title),
+                            "prompt": prompt,
+                            "command": recovery_command(str(source.metadata.get("command") or control.settings.default_command), resumable_session(source), windows=control.settings.mode == "local-win") if resumable_session(source) else control.settings.default_command,
+                            "conversation_id": key,
+                            "goal": source.metadata.get('goal', ''),
+                            "auto_continue_goal": source.metadata.get('auto_continue_goal', False),
+                            "max_restart_attempts": source.metadata.get('max_restart_attempts', 3),
+                            "run_for_seconds": source.metadata.get("run_for_seconds", 0),
+                            "model": str(data.get("model") or source.metadata.get("model") or control.ui_settings.get("default_model") or "5.5"),
+                            "reasoning_effort": str(data.get("reasoning_effort") or source.metadata.get("reasoning_effort") or control.ui_settings.get("default_reasoning_effort") or "high"),
+                            "fast_mode": bool(source.metadata.get("fast_mode", control.ui_settings.get("default_fast_mode", False))),
+                            "managed": True,
+                            "auto_restart": bool(source.metadata.get("auto_restart", True)),
+                            "recover_delay_seconds": source.metadata.get("recover_delay_seconds", 60),
+                            "resume_command": source.metadata.get("resume_command", "/resume"),
+                            "workspace": dict(source.metadata.get("workspace") or {}),
+                            "network": dict(source.metadata.get("network") or {}),
+                            "node": dict(source.metadata.get("node") or {}),
+                            "codex_config": dict(source.metadata.get("codex_config") or {}),
+                            "git_account": dict(source.metadata.get("git_account") or {}),
+                            "user": dict(source_owner),
+                            "cpu_limit": source.metadata.get("cpu_limit") or "1000m",
+                            "memory_limit": source.metadata.get("memory_limit") or "1Gi",
+                            "continued_from_task_id": source.id,
+                            "continued_from_session_id": source.session_id,
+                        }
+                        if source.metadata.get('conversation_project'):
+                            target=source.metadata['conversation_project']
+                            if ctx.get('is_admin') and control.settings.mode in {'local','local-mac','local-win'}:
+                                resolve_local_folder(control.settings, target, control.local_folder_grants)
+                            else:
+                                resolve_workspace(control.settings, {'workspace': {'project_dir':target,'auto_create':False}}, control.ui_settings, ctx, group=group_policy(control,ctx.get('group','default')))
+                            follow_up['workspace']={**follow_up['workspace'], 'project_dir':target, 'control_dir':target}
+                        follow_up['workbench'] = bool(source.metadata.get('workbench'))
+                        timing = control_policy({key:data[key] for key in ('start_at','stop_at','run_for_seconds') if key in data})
+                        follow_up.update(timing)
+                        if timing.get('start_at', 0) > time.time():
+                            follow_up['launch_mode'] = 'scheduled'
+                            continued = control.manager.create_task_record(follow_up)
+                        else:
+                            continued = control.manager.create_and_start(follow_up)
+                        control.platform_db.add_audit(ctx["name"], "task.continue", "task", continued.id, "continued task session", {"source_task_id": source.id})
+                        return {"task": continued.to_dict(), "source_task_id": source.id}
                 if len(parts) == 4 and parts[3] == "audit" and method == "GET":
                     task = control.store.get_task(task_id)
                     require_task_access(task, ctx)
@@ -2187,12 +2703,17 @@ def make_handler(control: ControlPlane):
                         "platform_records": control.platform_db.list_audit(limit=200, target_type="task", target_id=task_id),
                     }
                 if len(parts) == 4 and parts[3] == "start" and method == "POST":
-                    task = control.store.get_task(task_id)
-                    require_task_access(task, ctx)
-                    require_group_capacity(control, task.metadata.get("user") if isinstance(task.metadata.get("user"), dict) else user_payload(ctx), ctx, action="start")
-                    started = control.manager.start_task(task_id)
-                    control.platform_db.add_audit(ctx["name"], "task.start", "task", task_id, "started task", {"owner": task_owner(started), "status": started.status})
-                    return {"task": started.to_dict()}
+                    with control.manager._admission_lock:
+                        task = control.store.get_task(task_id)
+                        require_task_access(task, ctx)
+                        data = self._read_json()
+                        if 'model' in data or 'reasoning_effort' in data:
+                            task = control.manager.configure_pending_execution(task_id, data)
+                        require_group_capacity(control, task.metadata.get("user") if isinstance(task.metadata.get("user"), dict) else user_payload(ctx), ctx, action="start")
+                        control.store.patch_task(task_id, metadata={"launch_mode": "now", "start_at": 0})
+                        started = control.manager.start_task(task_id)
+                        control.platform_db.add_audit(ctx["name"], "task.start", "task", task_id, "started task", {"owner": task_owner(started), "status": started.status})
+                        return {"task": started.to_dict()}
                 if len(parts) == 4 and parts[3] == "resume" and method == "POST":
                     task = control.store.get_task(task_id)
                     require_task_access(task, ctx)
@@ -2215,7 +2736,7 @@ def make_handler(control: ControlPlane):
             raise ApiError(HTTPStatus.NOT_FOUND, "api route not found")
 
         def _json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
-            body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.send_response(int(status))
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -2226,7 +2747,7 @@ def make_handler(control: ControlPlane):
             if path in {"", "/"}:
                 path = "/index.html"
             candidate = (WEB_ROOT / path.lstrip("/")).resolve()
-            if not str(candidate).startswith(str(WEB_ROOT.resolve())) or not candidate.is_file():
+            if not candidate.is_relative_to(WEB_ROOT.resolve()) or not candidate.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             body = candidate.read_bytes()
@@ -2255,7 +2776,10 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        server.control._scheduler_stop.set()
+        server.control._throughput_stop.set()
         server.server_close()
+        server.control.store.flush()
 
 
 if __name__ == "__main__":
