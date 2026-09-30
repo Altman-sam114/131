@@ -55,7 +55,7 @@ const taskWorkbench = (() => {
   function newConversation(path=selectedPath,activate=true) {
     if(activate&&scope!=='active'){scope='active';document.querySelectorAll('[data-bench-scope]').forEach(x=>x.classList.toggle('selected',x.dataset.benchScope===scope));load();}
     saveDraft();version++;selected=null;turns=[];cursor='';selectedPath=path;policyDirty=false;selecting=false;$b('bench-live').textContent='准备就绪';$b('bench-error').textContent='';$b('view-tasks').classList.remove('show-projects');
-    $b('bench-project').value=path;$b('bench-project').disabled=false;$b('bench-model').disabled=false;$b('bench-effort').disabled=false;
+    $b('bench-project').value=path;$b('bench-project').disabled=false;$b('bench-model').disabled=false;$b('bench-effort').disabled=false;syncSettingPicker();
     $b('bench-policy').reset();setPolicy({});loadDraft();welcome();renderHeader();renderTree();switchTab('conversation');
     sessionStorage.removeItem('fleet:selected:'+state.currentUser.name);$b('bench-compose-hint').textContent='⌘ / Ctrl + Enter 发送 · 提示词草稿自动保留';$b('bench-prompt').focus();
   }
@@ -84,7 +84,7 @@ const taskWorkbench = (() => {
     terminalCursor=0;terminalEpoch='';terminal?.reset();$b('bench-feed').replaceChildren();$b('bench-error').textContent='';
     setPolicy(task.metadata||{});loadDraft();renderHeader();renderTree();
     $b('bench-project').value=selectedPath;$b('bench-project').disabled=true;
-    setSelect('bench-model',task.metadata?.model||'5.5');$b('bench-model').disabled=false;$b('bench-effort').value=task.metadata?.reasoning_effort||'high';$b('bench-effort').disabled=false;
+    setSelect('bench-model',task.metadata?.model||'gpt-5.6-luna');$b('bench-model').disabled=false;$b('bench-effort').value=task.metadata?.reasoning_effort||'high';$b('bench-effort').disabled=false;syncSettingPicker();
     sessionStorage.setItem('fleet:selected:'+state.currentUser.name,task.metadata?.conversation_id||task.id);
     try {
       if(external(task)){switchTab('conversation');historyEvents=[];olderCursor='';await readHistory(false,request);return;}
@@ -259,7 +259,7 @@ const taskWorkbench = (() => {
   if(localStorage.getItem('fleet:wide')==='true'){$b('bench-feed').classList.add('wide');$b('bench-width').textContent='舒适阅读';}
   function openStudio(kind='prompt') {studio=kind;$b('bench-studio-text').value=kind==='goal'?$b('bench-goal').value:(selected?.prompt||$b('bench-prompt').value);
     document.querySelectorAll('[data-studio]').forEach(b=>b.classList.toggle('selected',b.dataset.studio===kind));
-    $b('bench-studio-model').textContent=`${$b('bench-model').selectedOptions[0]?.textContent||'默认模型'} · ${$b('bench-effort').selectedOptions[0]?.textContent||'深度'}`;
+    $b('bench-studio-model').textContent=`${$b('bench-model').selectedOptions[0]?.textContent||'默认模型'} · ${$b('bench-effort').selectedOptions[0]?.textContent||'High'}`;
     $b('bench-studio-save').textContent=kind==='goal'?'保存目标':selected?.status==='pending'?'保存提示词':'放入输入框';
     $b('bench-studio-hint').textContent=kind==='goal'?'编辑后的目标会用于下一次 CLI 执行；也可在本轮结束后立即发送 /goal edit。':selected?.status==='pending'?'任务尚未启动，可直接修改本轮提示词。':'保留已执行的提示词记录。编辑后放入输入框，可作为下一轮继续发送。';
     $b('bench-goal-apply').hidden=kind!=='goal'||!selected;$b('bench-goal-apply').disabled=active(selected);$b('bench-studio-error').textContent='';studioCount();if(!$b('bench-prompt-studio').open)$b('bench-prompt-studio').showModal();}
@@ -276,7 +276,29 @@ const taskWorkbench = (() => {
     $b('bench-prompt-studio').close();
   }catch(err){$b('bench-studio-error').textContent=err.message;}}
   $b('bench-studio-save').onclick=()=>saveStudio();$b('bench-goal-apply').onclick=()=>saveStudio(true);
+  const effortValues=['low','medium','high','xhigh','max','ultra'];
+  const effortLabels={low:'Low',medium:'Medium',high:'High',xhigh:'Extra High',max:'Max',ultra:'Ultra'};
+  const modelLabels={'gpt-5.6-luna':'gpt-5.6-luna','gpt-6-astra':'gpt-6-astra','gpt-6.1-sol':'gpt-6.1-sol','gpt-6-sol':'gpt-6-sol','gpt-6-luna':'gpt-6-luna','gpt-5.6-sol':'gpt-5.6-sol','gpt-5.6-terra':'gpt-5.6-terra','5.5':'gpt-5.5','5.4':'gpt-5.4','5.4mini':'gpt-5.4mini'};
+  function syncSettingPicker(){
+    const model=$b('bench-model'), effort=$b('bench-effort');
+    if(!model||!effort)return;
+    const modelName=modelLabels[model.value]||model.value||'gpt-5.6-luna';
+    $b('bench-model-trigger').textContent=modelName+'⌄';
+    $b('bench-effort-trigger').textContent=(effortLabels[effort.value]||'High')+'⌄';
+    const index=Math.max(0,effortValues.indexOf(effort.value));
+    $b('bench-effort-range').value=index;$b('bench-effort-value').textContent=effortLabels[effort.value]||'High';
+    document.querySelectorAll('#bench-model-options button').forEach(button=>button.classList.toggle('selected',button.dataset.model===model.value));
+  }
+  function closeSettingPicker(){const popover=$b('bench-settings-popover');popover.hidden=true;$b('bench-model-trigger').setAttribute('aria-expanded','false');$b('bench-effort-trigger').setAttribute('aria-expanded','false');}
+  function toggleSettingPicker(){const popover=$b('bench-settings-popover'),open=popover.hidden;popover.hidden=!open;$b('bench-model-trigger').setAttribute('aria-expanded',String(open));$b('bench-effort-trigger').setAttribute('aria-expanded',String(open));if(open)syncSettingPicker();}
+  const modelOptions=$b('bench-model-options');
+  modelOptions.innerHTML=Object.entries(modelLabels).map(([value,label])=>`<button type="button" data-model="${e(value)}"><span>${e(label)}</span><i>›</i></button>`).join('');
+  $b('bench-model-trigger').onclick=toggleSettingPicker;$b('bench-effort-trigger').onclick=toggleSettingPicker;$b('bench-settings-close').onclick=closeSettingPicker;
+  modelOptions.addEventListener('click',event=>{const button=event.target.closest('[data-model]');if(!button)return;$b('bench-model').value=button.dataset.model;$b('bench-model').dispatchEvent(new Event('change',{bubbles:true}));syncSettingPicker();});
+  $b('bench-effort-range').oninput=()=>{$b('bench-effort').value=effortValues[Number($b('bench-effort-range').value)]||'high';$b('bench-effort').dispatchEvent(new Event('change',{bubbles:true}));syncSettingPicker();};
+  document.addEventListener('click',event=>{if(!$b('bench-settings-popover').hidden&&!event.target.closest('#bench-settings-popover,#bench-model-trigger,#bench-effort-trigger'))closeSettingPicker();});
   for(const id of ['bench-model','bench-effort'])$b(id).onchange=()=>{
+    syncSettingPicker();
     if(selected?.status==='pending'){
       const taskId=selected.id, config={model:$b('bench-model').value,reasoning_effort:$b('bench-effort').value};
       tuningSave=tuningSave.then(async()=>{

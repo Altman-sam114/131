@@ -291,7 +291,7 @@ async function loadConfig() {
   $('#cluster-meta').textContent = `${cfg.mode === 'simulator' ? '模拟环境 · 数据不代表真实上游负载' : cfg.mode} · ${cfg.namespace}`;
   $('#workspace-mode').textContent = cfg.mode === 'simulator' ? '模拟环境' : cfg.mode.toUpperCase();
   $('#command-input').value = state.settings.default_command || cfg.default_command;
-  $('#task-model').value = state.settings.default_model || '5.5';
+  $('#task-model').value = state.settings.default_model || 'gpt-5.6-luna';
   $('#task-custom-model').closest('label').hidden = $('#task-model').value !== 'custom';
   $('#task-reasoning').value = state.settings.default_reasoning_effort || 'high';
   $('#task-fast-mode').checked = Boolean(state.settings.default_fast_mode);
@@ -307,7 +307,7 @@ async function loadConfig() {
 
 function fillSettings(cfg, settings) {
   $('#settings-default-command').value = settings.default_command || cfg.default_command;
-  $('#settings-default-model').value = settings.default_model || '5.5';
+  $('#settings-default-model').value = settings.default_model || 'gpt-5.6-luna';
   $('#settings-default-reasoning').value = settings.default_reasoning_effort || 'high';
   $('#settings-default-fast').checked = Boolean(settings.default_fast_mode);
   $('#settings-project-root').value = settings.default_project_root || cfg.workspace_root || '';
@@ -321,7 +321,7 @@ function fillSettings(cfg, settings) {
   $('#settings-codex-mount').value = settings.codex_mount_path || '/root/.codex';
   $('#settings-api-monitor').checked = Boolean(settings.api_key_monitor_enabled ?? true);
   $('#settings-api-interval').value = settings.api_probe_interval || '5m';
-  $('#settings-api-model').value = settings.api_probe_model || '5.5';
+  $('#settings-api-model').value = settings.api_probe_model || 'gpt-5.6-luna';
   $('#settings-mac-mode-row').hidden = cfg.mode !== 'local-mac';
   $('#settings-mac-mode').value = settings.local_mac_execution_mode || (settings.recovery_beast_mode ? 'beast' : 'normal');
   $('#settings-auto-recover').checked = Boolean(settings.auto_recover_enabled ?? true);
@@ -433,7 +433,7 @@ function renderSettingsSummary(cfg, settings) {
   const auth = cfg.auth || {};
   const items = [
     ['运行模式', cfg.mode || '-', cfg.namespace || 'namespace', 'mode'],
-    ['默认模型', settings.default_model || '5.5', command.includes('codex exec') ? 'exec' : 'custom command', 'model'],
+    ['默认模型', settings.default_model || 'gpt-5.6-luna', command.includes('codex exec') ? 'exec' : 'custom command', 'model'],
     ['API 监测', (settings.api_key_monitor_enabled ?? true) ? 'on' : 'off', settings.api_probe_interval || '5m', (settings.api_key_monitor_enabled ?? true) ? 'ok' : 'muted'],
     ['自动恢复', (settings.auto_recover_enabled ?? true) ? 'on' : 'off', settings.recovery_beast_mode ? 'beast mode' : `window ${settings.recovery_max_window || 16}`, settings.recovery_beast_mode ? 'warn' : 'recovery'],
     ['外部 Codex', settings.use_external_codex_config ? 'enabled' : 'off', settings.external_codex_path ? 'path configured' : 'default', settings.use_external_codex_config ? 'auth' : 'muted'],
@@ -443,7 +443,7 @@ function renderSettingsSummary(cfg, settings) {
 }
 
 async function refreshAuth(runProbe = false) {
-  const model = $('#settings-api-model')?.value || state.settings?.api_probe_model || '5.5';
+  const model = $('#settings-api-model')?.value || state.settings?.api_probe_model || 'gpt-5.6-luna';
   const data = runProbe ? await api('/api/auth-probe', { method: 'POST', body: JSON.stringify({ model }) }) : await api('/api/auth-status');
   const auth = data.auth || {};
   $('#auth-state').textContent = auth.ok ? '可用' : '不可用';
@@ -2332,7 +2332,7 @@ function addLocalImportPaths(paths) {
       path,
       mode: 'latest',
       prompt: '',
-      model: state.settings.default_model || '5.5',
+      model: state.settings.default_model || 'gpt-5.6-luna',
       reasoning: state.settings.default_reasoning_effort || 'high',
       fast: Boolean(state.settings.default_fast_mode),
       status: 'ready',
@@ -2344,7 +2344,7 @@ function addLocalImportPaths(paths) {
 }
 
 function localModelOptions(selected) {
-  const models = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', '5.5', '5.4', '5.4mini'];
+  const models = ['gpt-5.6-luna', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', '5.5', '5.4', '5.4mini'];
   return models.map((model) => `<option value="${model}"${model === selected ? ' selected' : ''}>${model}</option>`).join('');
 }
 

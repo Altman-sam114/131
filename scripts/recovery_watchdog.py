@@ -51,7 +51,7 @@ def http_json(path: str, method: str = "GET", payload: dict | None = None, timeo
 
 def fresh_api_ok() -> bool:
     try:
-        probe = http_json("/api/auth-probe", "POST", {"model": "5.5"}, timeout=50)
+        probe = http_json("/api/auth-probe", "POST", {"model": "gpt-5.6-luna"}, timeout=50)
     except Exception:
         return False
     return bool((probe.get("auth") or {}).get("ok"))
@@ -98,7 +98,7 @@ def safe_post_settings() -> None:
         "recover_delay_seconds": 90,
         "api_probe_interval": "1m",
         "default_command": "codex exec --sandbox danger-full-access --skip-git-repo-check",
-        "default_model": "5.5",
+        "default_model": "gpt-5.6-luna",
     }
     http_json("/api/settings", "POST", payload, timeout=10)
 
@@ -249,7 +249,7 @@ def create_missing_continuous_tasks(tasks: list[dict], scheduler: dict) -> None:
         payload = {
             "title": f"{project_id}-{name}-watchdog-{time.strftime('%H%M%S')}",
             "prompt": prompt,
-            "model": "5.5",
+            "model": "gpt-5.6-luna",
             "managed": True,
             "auto_restart": True,
             "workspace": {"project_dir": f"/app/codex/{name}", "auto_create": False},

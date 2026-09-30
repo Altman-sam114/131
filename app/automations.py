@@ -30,7 +30,7 @@ def normalize(data, current=None):
     if not isinstance(data, dict):
         raise ValueError('任务配置必须是对象')
     merged = {**(current or {}), **data}
-    merged.setdefault('model', 'gpt-6-astra')
+    merged.setdefault('model', 'gpt-5.6-luna')
     result = {}
     for key, label, limit in [('title', '任务名称', 120), ('prompt', '任务指令', 50000), ('project_dir', '项目目录', 4096), ('model', '模型', 120)]:
         value = str(merged.get(key) or '').strip()

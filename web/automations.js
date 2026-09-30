@@ -2,7 +2,7 @@
 const automationPanel = (() => {
   const $ = id => document.getElementById(id), e = escapeHtml;
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  const effortNames = {none:'不思考', minimal:'最少', low:'轻度', medium:'标准', high:'深度', xhigh:'更深入', max:'最大', ultra:'Ultra'};
+  const effortNames = {none:'None', minimal:'Minimal', low:'Low', medium:'Medium', high:'High', xhigh:'Extra High', max:'Max', ultra:'Ultra'};
   const runNames = {claimed:'等待执行', submitted:'已启动', skipped:'已跳过', pending:'待启动', queued:'启动中', running:'运行中', waiting_recovery:'等待恢复', succeeded:'已完成', failed:'失败', canceled:'已停止'};
   let snapshot = {automations:[], runs:[], events:[]}, options = {projects:[],models:[]};
   let anchor = new Date(), selectedDay = dayKey(new Date()), calendarMode = 'month';
@@ -132,7 +132,7 @@ const automationPanel = (() => {
     const model=$(prefix+'model').value, select=$(prefix+'effort'), previous=select.value;
     const mapped=model==='5.5'?'gpt-5.5':model;
     const levels=options.models.find(m=>m.id===mapped)?.efforts?.filter(v=>v in effortNames);
-    select.innerHTML=(levels?.length?levels:['low','medium','high','xhigh']).map(v=>`<option value="${v}">${e(effortNames[v])} · ${v}</option>`).join('');
+    select.innerHTML=(levels?.length?levels:['low','medium','high','xhigh']).map(v=>`<option value="${v}">${e(effortNames[v])}</option>`).join('');
     select.value=[...select.options].some(o=>o.value===previous)?previous:'high';if(!select.value)select.selectedIndex=0;
   }
   function draftKey(form){return `fleet:automation-draft:${state.currentUser.name}:${form}`;}
@@ -156,7 +156,7 @@ const automationPanel = (() => {
     $('auto-editor-title').textContent=copy?'复制自动任务':spec?'编辑自动任务':'创建自动任务';
     $('auto-title').value=spec?spec.title+(copy?' · 副本':''):'';$('auto-prompt').value=spec?.prompt||'';
     $('auto-project').value=spec?.project_dir||options.projects[0]?.path||'';
-    $('auto-model').value=spec?.model||options.default_model||state.settings.default_model||'5.5';updateEfforts('auto-');selectEffort('auto-effort',spec?.reasoning_effort||options.default_effort||'high');
+    $('auto-model').value=spec?.model||options.default_model||state.settings.default_model||'gpt-5.6-luna';updateEfforts('auto-');selectEffort('auto-effort',spec?.reasoning_effort||options.default_effort||'high');
     let initial=Date.now()/1000+3600;if(date){initial=new Date(date+'T01:00:00').getTime()/1000;if(initial<=Date.now()/1000)initial=Date.now()/1000+3600;}
     const tz=spec?.timezone||zone;$('auto-timezone').value=tz;
     $('auto-start').value=dateField(spec&&!copy?spec.start_at:initial,tz);$('auto-end').value=spec&&!copy?dateField(spec.end_at,tz):'';
@@ -196,7 +196,7 @@ const automationPanel = (() => {
   }
   function openRelay(){
     $('auto-relay-form').reset();$('auto-relay-error').textContent='';$('auto-relay-project').value=options.projects[0]?.path||'';
-    $('auto-relay-model').value=options.default_model||state.settings.default_model||'5.5';updateEfforts('auto-relay-');selectEffort('auto-relay-effort',options.default_effort||'high');
+    $('auto-relay-model').value=options.default_model||state.settings.default_model||'gpt-5.6-luna';updateEfforts('auto-relay-');selectEffort('auto-relay-effort',options.default_effort||'high');
     const first=new Date();first.setHours(1,0,0,0);if(first.getTime()<=Date.now())first.setDate(first.getDate()+1);
     for(let i=0;i<3;i++)$('auto-relay-at-'+i).value=dateField(first.getTime()/1000+i*5*3600);
     restoreDraft('auto-relay-form');$('auto-relay-dialog').showModal();

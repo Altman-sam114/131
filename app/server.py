@@ -49,7 +49,7 @@ DEFAULT_UI_SETTINGS = {
     "external_codex_path": "",
     "codex_mount_path": "/root/.codex",
     "default_command": "",
-    "default_model": "gpt-6-astra",
+    "default_model": "gpt-5.6-luna",
     "default_reasoning_effort": "high",
     "default_fast_mode": False,
     "default_project_root": "",
@@ -134,7 +134,7 @@ def ui_model_alias(model: str) -> str:
     for alias, full_name in MODEL_NAME_MAP.items():
         if normalized in {alias, full_name}:
             return alias
-    return normalized or "5.5"
+    return normalized or "gpt-5.6-luna"
 
 
 class ApiError(Exception):
@@ -527,7 +527,7 @@ class ControlPlane:
         elif now >= self._next_api_probe_at:
             self._next_api_probe_at = now + interval
             scheduler["last_probe_at"] = now
-            self.auth_probe_status = codex_auth_status(self, run_probe=True, model=str(self.ui_settings.get("api_probe_model") or "5.5"))
+            self.auth_probe_status = codex_auth_status(self, run_probe=True, model=str(self.ui_settings.get("api_probe_model") or "gpt-5.6-luna"))
             scheduler["last_probe_ok"] = bool(self.auth_probe_status.get("ok"))
         waiting = self.store.list_tasks(status="waiting_recovery", limit=500)
         latest_signal = self._latest_recoverable_signal()
@@ -539,7 +539,7 @@ class ControlPlane:
             force_probe = True
         if force_probe and self.ui_settings.get("api_key_monitor_enabled", True) and not mock_mac_worker:
             scheduler["last_probe_at"] = now
-            self.auth_probe_status = codex_auth_status(self, run_probe=True, model=str(self.ui_settings.get("api_probe_model") or "5.5"))
+            self.auth_probe_status = codex_auth_status(self, run_probe=True, model=str(self.ui_settings.get("api_probe_model") or "gpt-5.6-luna"))
             scheduler["last_probe_ok"] = bool(self.auth_probe_status.get("ok"))
         if now < float(scheduler.get("pause_until") or 0):
             scheduler["state"] = "backoff"
@@ -1393,7 +1393,7 @@ def codex_auth_status(control: ControlPlane | None = None, run_probe: bool = Fal
         "last_check_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "ok": configured and (config_file.exists() or ccswitch_configured or hostpath_configured),
         "last_error": None,
-        "model": model or settings.get("api_probe_model") or "5.5",
+        "model": model or settings.get("api_probe_model") or "gpt-5.6-luna",
     }
     if run_probe:
         probe = run_curl_api_probe(probe_path, str(result["model"]))
@@ -1960,7 +1960,7 @@ def make_handler(control: ControlPlane):
                                     models.append({'id': model['slug'], 'name': model.get('display_name') or model['slug'], 'efforts': levels})
                     except (OSError, ValueError, TypeError, AttributeError):
                         pass
-                    return {'projects': list(projects.values()), 'models': models, 'default_model': control.ui_settings.get('default_model', 'gpt-6-astra'),
+                    return {'projects': list(projects.values()), 'models': models, 'default_model': control.ui_settings.get('default_model', 'gpt-5.6-luna'),
                         'default_effort': control.ui_settings.get('default_reasoning_effort', 'high')}
                 if path == '/api/automations/preview' and method == 'POST':
                     spec = normalize_automation(self._read_json())
@@ -2271,7 +2271,7 @@ def make_handler(control: ControlPlane):
                 return {"ok": True, "model": model, "note": "model name accepted; connection will be validated at task runtime"}
             if path == "/api/auth-probe" and method == "POST":
                 data = self._read_json()
-                model = str(data.get("model") or control.ui_settings.get("api_probe_model") or "5.5")
+                model = str(data.get("model") or control.ui_settings.get("api_probe_model") or "gpt-5.6-luna")
                 control.auth_probe_status = codex_auth_status(control, run_probe=True, model=model)
                 control.recovery_scheduler["last_probe_at"] = time.time()
                 control.recovery_scheduler["last_probe_ok"] = bool(control.auth_probe_status.get("ok"))
@@ -2426,7 +2426,7 @@ def make_handler(control: ControlPlane):
                     "title": str(body.get("title") or folder.name or "local-codex-task"),
                     "prompt": prompt,
                     "command": command,
-                    "model": str(body.get("model") or control.ui_settings.get("default_model") or "5.5"),
+                    "model": str(body.get("model") or control.ui_settings.get("default_model") or "gpt-5.6-luna"),
                     "reasoning_effort": str(body.get("reasoning_effort") or control.ui_settings.get("default_reasoning_effort") or "high"),
                     "fast_mode": bool(body.get("fast_mode", control.ui_settings.get("default_fast_mode", False))),
                     "managed": True,
@@ -2462,7 +2462,7 @@ def make_handler(control: ControlPlane):
                 data = self._read_json()
                 data.pop("conversation_id", None)
                 data.update(control_policy({key: data[key] for key in ("goal", "auto_continue_goal", "auto_restart", "max_restart_attempts", "recover_delay_seconds", "start_at", "stop_at", "run_for_seconds") if key in data}))
-                data["model"] = str(data.get("model") or control.ui_settings.get("default_model") or "5.5")
+                data["model"] = str(data.get("model") or control.ui_settings.get("default_model") or "gpt-5.6-luna")
                 data["reasoning_effort"] = str(data.get("reasoning_effort") or control.ui_settings.get("default_reasoning_effort") or "high")
                 data["fast_mode"] = bool(data.get("fast_mode", control.ui_settings.get("default_fast_mode", False)))
                 data["managed"] = bool(data.get("managed", True))
@@ -2657,7 +2657,7 @@ def make_handler(control: ControlPlane):
                             "auto_continue_goal": source.metadata.get('auto_continue_goal', False),
                             "max_restart_attempts": source.metadata.get('max_restart_attempts', 3),
                             "run_for_seconds": source.metadata.get("run_for_seconds", 0),
-                            "model": str(data.get("model") or source.metadata.get("model") or control.ui_settings.get("default_model") or "5.5"),
+                            "model": str(data.get("model") or source.metadata.get("model") or control.ui_settings.get("default_model") or "gpt-5.6-luna"),
                             "reasoning_effort": str(data.get("reasoning_effort") or source.metadata.get("reasoning_effort") or control.ui_settings.get("default_reasoning_effort") or "high"),
                             "fast_mode": bool(source.metadata.get("fast_mode", control.ui_settings.get("default_fast_mode", False))),
                             "managed": True,

@@ -68,7 +68,7 @@ def runtime_patch(**kwargs) -> dict:
 
 
 def mapped_model(value: str | None) -> str:
-    raw = str(value or "5.5")
+    raw = str(value or "gpt-5.6-luna")
     return MODEL_NAME_MAP.get(raw, raw)
 
 
@@ -206,7 +206,7 @@ class TaskManager:
             task = self.store.get_task(task_id)
             if task.status != 'pending':
                 raise ValueError('任务已启动，模型与推理强度请用于下一轮')
-            model = str(data.get('model') or task.metadata.get('model') or '5.5')
+            model = str(data.get('model') or task.metadata.get('model') or 'gpt-5.6-luna')
             effort = str(data.get('reasoning_effort') or task.metadata.get('reasoning_effort') or 'high')
             if effort not in REASONING_EFFORTS:
                 raise ValueError('不支持的推理强度')
@@ -220,7 +220,7 @@ class TaskManager:
     def create_task_record(self, data: dict) -> Task:
         title = str(data.get("title") or data.get("name") or "untitled")
         prompt = str(data.get("prompt") or "")
-        model = str(data.get("model") or "5.5")
+        model = str(data.get("model") or "gpt-5.6-luna")
         reasoning_effort = str(data.get("reasoning_effort") or "high").lower()
         if reasoning_effort not in REASONING_EFFORTS:
             reasoning_effort = "high"
