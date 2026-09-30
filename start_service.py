@@ -10,6 +10,7 @@ import argparse
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import webbrowser
@@ -17,6 +18,21 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+def next_available_port(host: str, requested: int) -> int:
+    """Pick the requested port, or the next free one when another instance owns it."""
+    for port in range(requested, requested + 100):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((host, port))
+            return port
+        except OSError:
+            continue
+        finally:
+            probe.close()
+    raise RuntimeError(f"从 {requested} 开始没有可用端口")
 
 
 def python_command() -> str:
@@ -42,6 +58,9 @@ def main() -> int:
     if args.mode == "local-win" and os.name != "nt":
         parser.error("local-win 只能在 Windows 使用")
 
+    requested_port = args.port
+    args.port = next_available_port(args.host, requested_port)
+
     env = os.environ.copy()
     env.update({
         "PYTHONUTF8": "1",
@@ -60,6 +79,8 @@ def main() -> int:
         env.setdefault("CODEX_DOCKER_MODE_ENABLED", "false")
 
     command = [python_command(), str(ROOT / "run.py")]
+    if args.port != requested_port:
+        print(f"端口 {requested_port} 已占用，已自动切换到 {args.port}。", flush=True)
     print(f"Codex Fleet: http://{args.host}:{args.port}", flush=True)
     print("按 Ctrl+C 停止服务。", flush=True)
     popen_kwargs = {"cwd": ROOT, "env": env}
@@ -86,7 +107,7 @@ def main() -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, stop)
     if not args.no_browser:
-        webbrowser.open(f"http://{args.host}:{args.port}/#automations")
+        webbrowser.open(f"http://{args.host}:{args.port}/#tasks")
     try:
         return child.wait()
     except KeyboardInterrupt:

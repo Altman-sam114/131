@@ -122,3 +122,19 @@ body[data-page=tasks] .bench-setting-trigger:hover,body[data-page=tasks] .bench-
 .bench-effort-control input[type=range]{width:100%;height:5px;margin:9px 0 8px;accent-color:var(--accent);cursor:grab;}
 .bench-effort-scale{display:flex;justify-content:space-between;gap:3px;color:var(--muted);font-size:8px;}
 @media(max-width:600px){.bench-settings-popover{right:10px;bottom:66px;width:min(318px,calc(100vw - 32px));}.bench-model-options{grid-template-columns:1fr 1fr;}body[data-page=tasks] .bench-project-picker{max-width:135px;}}
+
+/* Composer follows the Codex message surface: one calm input with controls grouped at bottom-right. */
+body[data-page=tasks] .bench-composer{max-width:900px;margin:14px auto 18px;padding:16px 17px 12px;border-radius:22px;background:color-mix(in srgb,var(--panel) 96%,var(--accent) 4%);border-color:color-mix(in srgb,var(--border-bright) 72%,var(--accent) 28%);}
+body[data-page=tasks] .bench-composer textarea{min-height:74px;max-height:220px;font-size:14px;line-height:1.65;padding:2px 1px;}
+body[data-page=tasks] #bench-compose-context{display:none;}
+body[data-page=tasks] .bench-compose-toolbar{justify-content:flex-end;align-items:center;margin-top:12px;gap:6px;}
+body[data-page=tasks] .bench-project-picker{display:inline-flex;align-items:center;gap:5px;max-width:220px;order:1;}
+body[data-page=tasks] .bench-context-label{font-size:10px;color:var(--muted);white-space:nowrap;}
+body[data-page=tasks] .bench-project-picker select{max-width:170px;padding:6px 24px 6px 8px;border:1px solid var(--border);border-radius:9px;background:var(--bg-elev);font-size:11px;}
+body[data-page=tasks] .bench-setting-trigger{order:2;border-radius:9px;padding:7px 10px;background:var(--bg-elev);}
+body[data-page=tasks] .bench-spacer{flex:1;order:3;}
+body[data-page=tasks] #bench-draft{order:4;padding:7px 9px;font-size:10px;}
+body[data-page=tasks] .bench-send-button{order:5;width:34px;height:34px;padding:0;border-radius:50%;font-size:20px;line-height:1;background:var(--accent);box-shadow:0 4px 12px color-mix(in srgb,var(--accent) 35%,transparent);}
+body[data-page=tasks] .bench-send-button:hover{transform:translateY(-1px);filter:brightness(1.08);}
+body[data-page=tasks] .bench-composer-foot{margin-top:9px;padding-top:8px;border-top:1px solid color-mix(in srgb,var(--border) 65%,transparent);}
+@media(max-width:760px){body[data-page=tasks] .bench-composer{margin:8px 10px 12px;padding:13px;border-radius:18px;}body[data-page=tasks] .bench-compose-toolbar{justify-content:flex-start;flex-wrap:wrap;}body[data-page=tasks] .bench-project-picker{max-width:calc(100% - 42px);}body[data-page=tasks] .bench-project-picker select{max-width:140px;}body[data-page=tasks] .bench-spacer{display:none;}body[data-page=tasks] #bench-draft{margin-left:auto;}}

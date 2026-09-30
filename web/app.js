@@ -165,7 +165,7 @@ function setView(name, options = {}) {
     if (active) btn.setAttribute('aria-current', 'page');
     else btn.removeAttribute('aria-current');
   });
-  $('#current-page').textContent = { monitor: '运行总览', tasks: '任务', storage: '存储空间', 'local-import': '导入本地任务', stats: '统计分析', audit: '审计记录', users: '成员与权限', settings: '平台设置' }[name] || '运行总览';
+  $('#current-page').textContent = { monitor: '运行总览', tasks: '控制台', storage: '存储空间', 'local-import': '导入本地任务', stats: '统计分析', audit: '审计记录', users: '成员与权限', settings: '平台设置' }[name] || '运行总览';
   if (name === 'monitor') { renderMonitorTable(); renderMonitorInsights(); }
   if (name === 'tasks') { renderTaskOwnerFilter(); renderTaskTable(); }
   if (name === 'stats') refreshStats().catch((err) => showDetail('统计刷新失败', err.message));
