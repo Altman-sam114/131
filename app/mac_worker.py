@@ -63,6 +63,9 @@ class MacWorkerClient:
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/v1/tasks", payload)
 
+    def models(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/models", payload)
+
     def allow_root(self, path: str | Path) -> dict[str, Any]:
         return self._request("POST", "/v1/roots", {"path": str(path)})
 

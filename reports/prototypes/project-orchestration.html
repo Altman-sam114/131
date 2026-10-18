@@ -1,0 +1,472 @@
+<meta charset="utf-8">
+<div id="project-flow-demo" lang="zh-CN" aria-label="项目与任务调度工作台交互预演">
+  <style>
+    #project-flow-demo{--pf-bg:light-dark(#f6f7f4,#17221e);--pf-panel:light-dark(#ffffff,#1d2a23);--pf-ink:light-dark(#25382f,#e9eee7);--pf-muted:light-dark(#68776e,#afbeb3);--pf-line:light-dark(#e0e6df,#344237);--pf-accent:light-dark(#26684c,#a7d5b4);--pf-soft:light-dark(#e8f1e9,#2e4435);--pf-amber:light-dark(#8b5b16,#edc27c);--pf-amber-bg:light-dark(#fbf2df,#3e3626);--pf-red:light-dark(#b64549,#f3a7a7);color:var(--pf-ink);font-family:"Avenir Next","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px;line-height:1.6;--pf-space:18px}
+    #project-flow-demo *{box-sizing:border-box}
+    #project-flow-demo [hidden]{display:none!important}
+    #project-flow-demo button,#project-flow-demo input,#project-flow-demo select,#project-flow-demo textarea{font:inherit;color:inherit}
+    #project-flow-demo button{background:var(--pf-panel);border:1px solid var(--pf-line);border-radius:8px;padding:7px 10px;min-height:34px}
+    #project-flow-demo button:hover:not(:disabled){background:var(--pf-soft)}
+    #project-flow-demo button:disabled{opacity:.42}
+    #project-flow-demo button.pf-primary{background:var(--pf-accent);border-color:var(--pf-accent);color:var(--pf-panel)}
+    #project-flow-demo button.pf-plain{background:transparent;border-color:transparent}
+    #project-flow-demo input,#project-flow-demo select,#project-flow-demo textarea{width:100%;min-width:0;background:var(--pf-panel);border:1px solid var(--pf-line);border-radius:8px;padding:9px}
+    #project-flow-demo textarea{resize:vertical;min-height:95px}
+    #project-flow-demo label{display:block}
+    #project-flow-demo label>span{display:block;color:var(--pf-muted);font-size:12px;margin-bottom:6px}
+    #project-flow-demo h2,#project-flow-demo h3,#project-flow-demo h4,#project-flow-demo p{margin:0}
+    #project-flow-demo h2{font-size:22px;line-height:1.4;font-weight:500;letter-spacing:-.6px}
+    #project-flow-demo h3{font-size:14px;font-weight:500}
+    #project-flow-demo h4{font-size:13px;font-weight:500}
+    #project-flow-demo strong{font-weight:500}
+    #project-flow-demo .pf-app{background:var(--pf-panel);border:1px solid var(--pf-line);border-radius:16px;overflow:hidden}
+    #project-flow-demo .pf-top{display:flex;align-items:center;gap:12px;padding:16px 100px 16px 20px;border-bottom:1px solid var(--pf-line);flex-wrap:wrap}
+    #project-flow-demo .pf-brand{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:500}
+    #project-flow-demo .pf-mark{display:grid;place-items:center;width:29px;height:29px;background:var(--pf-accent);color:var(--pf-panel);border-radius:9px}
+    #project-flow-demo .pf-muted{color:var(--pf-muted)}
+    #project-flow-demo .pf-small{font-size:12px}
+    #project-flow-demo .pf-top small{color:var(--pf-muted);font-size:12px}
+    #project-flow-demo .pf-shell{display:grid;grid-template-columns:169px minmax(0,1fr);min-height:680px}
+    #project-flow-demo .pf-rail{padding:20px 12px;background:var(--pf-bg);border-right:1px solid var(--pf-line)}
+    #project-flow-demo .pf-rail-title{color:var(--pf-muted);font-size:12px;margin:0 8px 12px}
+    #project-flow-demo .pf-projects{display:flex;flex-direction:column;gap:7px}
+    #project-flow-demo .pf-project{width:100%;display:block;text-align:left;padding:12px;border-color:transparent;background:transparent}
+    #project-flow-demo .pf-project[aria-pressed=true]{background:var(--pf-panel);border-color:var(--pf-line)}
+    #project-flow-demo .pf-project strong{display:block;margin-bottom:5px}
+    #project-flow-demo .pf-project small{display:block;font-size:11px;color:var(--pf-muted)}
+    #project-flow-demo .pf-rail-foot{margin:22px 8px;color:var(--pf-muted);font-size:12px}
+    #project-flow-demo .pf-work{min-width:0}
+    #project-flow-demo .pf-heading{padding:24px 24px 18px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center}
+    #project-flow-demo .pf-heading p{color:var(--pf-muted);font-size:12px;margin-bottom:5px;overflow-wrap:anywhere}
+    #project-flow-demo .pf-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+    #project-flow-demo .pf-statusline{margin:0 24px 16px;background:var(--pf-soft);border-radius:10px;padding:12px 14px;display:flex;gap:10px;align-items:flex-start}
+    #project-flow-demo .pf-statusline[data-wait=true]{background:var(--pf-amber-bg)}
+    #project-flow-demo .pf-dot{width:7px;height:7px;border-radius:50%;background:var(--pf-accent);flex:none;margin-top:7px}
+    #project-flow-demo .pf-statusline[data-wait=true] .pf-dot{background:var(--pf-amber)}
+    #project-flow-demo .pf-statusline small{color:var(--pf-muted);display:block;margin-top:3px;font-size:12px}
+    #project-flow-demo .pf-body{display:grid;grid-template-columns:minmax(0,1fr) 236px;border-top:1px solid var(--pf-line)}
+    #project-flow-demo .pf-center{min-width:0;padding:0 22px 22px}
+    #project-flow-demo .pf-tabs{display:flex;gap:16px;border-bottom:1px solid var(--pf-line);margin-bottom:20px;flex-wrap:wrap}
+    #project-flow-demo .pf-tabs button{border:0;background:transparent;border-radius:0;padding:14px 0;color:var(--pf-muted)}
+    #project-flow-demo .pf-tabs button[aria-selected=true]{color:var(--pf-accent);box-shadow:0 2px var(--pf-accent)}
+    #project-flow-demo .pf-section-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+    #project-flow-demo .pf-queue{list-style:none;margin:0;padding:0}
+    #project-flow-demo .pf-task{border:1px solid var(--pf-line);border-radius:10px;padding:12px;margin:9px 0;display:grid;grid-template-columns:24px minmax(0,1fr);gap:8px;background:var(--pf-panel)}
+    #project-flow-demo .pf-task[data-selected=true]{border-color:var(--pf-accent);background:var(--pf-soft)}
+    #project-flow-demo .pf-number{color:var(--pf-muted);padding-top:6px;font-variant-numeric:tabular-nums}
+    #project-flow-demo .pf-task-top{display:flex;gap:7px;align-items:flex-start;flex-wrap:wrap}
+    #project-flow-demo .pf-task-title{flex:1;min-width:100px;text-align:left!important;padding:3px 0!important;min-height:28px!important;border:0!important;background:transparent!important}
+    #project-flow-demo .pf-task-desc{font-size:12px;color:var(--pf-muted);margin-top:3px;overflow-wrap:anywhere}
+    #project-flow-demo .pf-task-foot{display:flex;align-items:center;justify-content:space-between;gap:7px;margin-top:10px;flex-wrap:wrap}
+    #project-flow-demo .pf-task-foot button{padding:2px 6px;min-height:27px;font-size:11px}
+    #project-flow-demo .pf-badge{display:inline-block;border-radius:5px;padding:2px 7px;font-size:11px;color:var(--pf-muted);background:var(--pf-bg);white-space:nowrap}
+    #project-flow-demo .pf-badge[data-active=true]{color:var(--pf-accent);background:var(--pf-soft)}
+    #project-flow-demo .pf-detail{margin-top:20px;border-top:1px solid var(--pf-line);padding-top:16px}
+    #project-flow-demo .pf-form{display:flex;flex-direction:column;gap:12px}
+    #project-flow-demo .pf-form-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+    #project-flow-demo .pf-form-actions small{color:var(--pf-muted);font-size:11px}
+    #project-flow-demo .pf-long-progress{margin-top:15px;padding:12px;background:var(--pf-bg);border-radius:9px}
+    #project-flow-demo .pf-checks{padding-left:18px;margin:10px 0 0}
+    #project-flow-demo .pf-checks li{margin:6px 0}
+    #project-flow-demo .pf-policy{border-left:1px solid var(--pf-line);padding:20px 16px;background:var(--pf-bg);min-width:0}
+    #project-flow-demo .pf-policy>section+section{margin-top:20px;padding-top:17px;border-top:1px solid var(--pf-line)}
+    #project-flow-demo .pf-policy h3{margin-bottom:12px}
+    #project-flow-demo .pf-policy label{margin-top:11px}
+    #project-flow-demo .pf-help{color:var(--pf-muted);font-size:12px;margin-top:9px}
+    #project-flow-demo .pf-pair{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+    #project-flow-demo .pf-inline-check{display:flex!important;align-items:flex-start;gap:8px}
+    #project-flow-demo .pf-inline-check input{width:16px;min-height:16px;margin-top:4px;accent-color:var(--pf-accent)}
+    #project-flow-demo .pf-inline-check span{font-size:12px!important;color:var(--pf-ink)!important}
+    #project-flow-demo .pf-clock{font-variant-numeric:tabular-nums;font-size:12px}
+    #project-flow-demo .pf-sim{border-top:1px solid var(--pf-line);background:var(--pf-bg);padding:16px 20px;display:flex;flex-direction:column;gap:10px}
+    #project-flow-demo .pf-sim-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+    #project-flow-demo .pf-sim-controls{display:flex;gap:6px;flex-wrap:wrap}
+    #project-flow-demo .pf-sim-controls button{font-size:12px}
+    #project-flow-demo .pf-receipt{background:var(--pf-bg);padding:15px;border-radius:9px;white-space:pre-wrap;overflow-wrap:anywhere}
+    #project-flow-demo .pf-history{list-style:none;padding:0;margin:0}
+    #project-flow-demo .pf-history li{padding:12px 0;border-bottom:1px solid var(--pf-line)}
+    #project-flow-demo .pf-history small{font-size:11px;color:var(--pf-muted);display:block;margin-bottom:4px}
+    #project-flow-demo .pf-empty{padding:28px 0;color:var(--pf-muted)}
+    #project-flow-demo details{margin-top:14px}
+    #project-flow-demo summary{font-size:12px;color:var(--pf-muted)}
+    #project-flow-demo .pf-toast{font-size:12px;color:var(--pf-accent);min-height:20px;padding-top:8px}
+    #project-flow-demo .pf-error{color:var(--pf-red)}
+    #project-flow-demo .pf-review{background:var(--pf-amber-bg);padding:12px;border-radius:9px;margin-top:12px}
+    #project-flow-demo .pf-review .pf-actions{margin-top:9px}
+    #project-flow-demo .pf-new{border:1px solid var(--pf-line);border-radius:10px;padding:14px;margin-top:12px}
+    @media(max-width:900px){#project-flow-demo .pf-shell{grid-template-columns:150px minmax(0,1fr)}#project-flow-demo .pf-body{grid-template-columns:minmax(0,1fr)}#project-flow-demo .pf-policy{border-left:0;border-top:1px solid var(--pf-line);display:grid;grid-template-columns:1fr 1fr;gap:20px}#project-flow-demo .pf-policy>section+section{margin:0;padding:0;border:0}}
+    @media(max-width:600px){#project-flow-demo .pf-shell{display:block}#project-flow-demo .pf-rail{border-right:0;border-bottom:1px solid var(--pf-line);padding:12px}#project-flow-demo .pf-projects{flex-direction:row}#project-flow-demo .pf-project{flex:1;min-width:0;padding:9px}#project-flow-demo .pf-rail-title,#project-flow-demo .pf-rail-foot{display:none}#project-flow-demo .pf-top{padding:14px 100px 14px 14px;gap:6px}#project-flow-demo .pf-heading{padding:18px 16px}#project-flow-demo .pf-statusline{margin:0 16px 16px}#project-flow-demo .pf-center{padding:0 16px 18px}#project-flow-demo .pf-policy{display:block;padding:18px 16px}#project-flow-demo .pf-policy>section+section{margin-top:18px;padding-top:18px;border-top:1px solid var(--pf-line)}#project-flow-demo .pf-sim{padding:16px}#project-flow-demo .pf-tabs{gap:14px}#project-flow-demo .pf-project small{font-size:11px}}
+    @media(pointer:coarse){#project-flow-demo button{min-height:44px}#project-flow-demo input,#project-flow-demo textarea,#project-flow-demo select{font-size:16px}#project-flow-demo .pf-task-foot button{min-height:44px}#project-flow-demo .pf-task-title{min-height:44px!important}}
+    @media(prefers-reduced-motion:no-preference){#project-flow-demo .pf-task{transition:background-color .15s,border-color .15s}#project-flow-demo button{transition:background-color .15s}}
+  </style>
+  <div class="pf-app">
+    <header class="pf-top">
+      <div class="pf-brand"><span class="pf-mark" aria-hidden="true"><i data-lucide="layers"></i></span>k8s-codex</div>
+      <small>项目工作台 · 交互预演，不执行真实任务</small>
+    </header>
+    <div class="pf-shell">
+      <aside class="pf-rail" aria-label="项目选择">
+        <div class="pf-rail-title">我的项目</div>
+        <div id="pf-projects" class="pf-projects"></div>
+        <div class="pf-rail-foot">项目保存目标<br>会话负责推进<br>交接连接每一轮</div>
+      </aside>
+      <main class="pf-work">
+        <header class="pf-heading">
+          <div><p id="pf-project-kind"></p><h2 id="pf-project-name"></h2></div>
+          <div class="pf-actions"><button id="pf-run" class="pf-primary" type="button">启动项目</button><button id="pf-pause" type="button" disabled>暂停项目</button></div>
+        </header>
+        <div class="pf-statusline" id="pf-status" aria-live="polite">
+          <span class="pf-dot" aria-hidden="true"></span><div><strong id="pf-state-text"></strong><small id="pf-next-text"></small></div>
+        </div>
+        <div class="pf-body">
+          <div class="pf-center">
+            <nav class="pf-tabs" role="tablist" aria-label="项目内容">
+              <button id="pf-tab-tasks" role="tab" aria-selected="true" aria-controls="pf-panel-tasks" data-tab="tasks" type="button">任务与目标</button>
+              <button id="pf-tab-handoff" role="tab" aria-selected="false" aria-controls="pf-panel-handoff" data-tab="handoff" type="button">交接</button>
+              <button id="pf-tab-history" role="tab" aria-selected="false" aria-controls="pf-panel-history" data-tab="history" type="button">执行记录</button>
+            </nav>
+            <section id="pf-panel-tasks" role="tabpanel" aria-labelledby="pf-tab-tasks">
+              <div class="pf-section-head"><h3 id="pf-task-heading">任务队列</h3><button id="pf-add" class="pf-plain" type="button">＋ 添加任务</button></div>
+              <ol class="pf-queue" id="pf-queue"></ol>
+              <form id="pf-new-form" class="pf-new pf-form" hidden>
+                <label><span>任务名称</span><input id="pf-new-title" maxlength="70" placeholder="例如：完善模型选择体验" required></label>
+                <label><span>完成条件</span><input id="pf-new-check" maxlength="180" placeholder="例如：模型与思考强度来自当前 Codex" required></label>
+                <div class="pf-actions"><button type="button" id="pf-new-save" class="pf-primary">加入队列</button><button type="button" id="pf-new-cancel">取消</button></div>
+              </form>
+              <div class="pf-detail" id="pf-detail">
+                <form id="pf-edit-form" class="pf-form">
+                  <label><span id="pf-goal-label">任务目标</span><textarea id="pf-goal" maxlength="900" required></textarea></label>
+                  <label id="pf-acceptance-label"><span>完成条件</span><input id="pf-acceptance" maxlength="250" required></label>
+                  <div class="pf-form-actions"><small id="pf-revision"></small><button type="button" id="pf-save">保存修改</button></div>
+                </form>
+                <div id="pf-milestones" class="pf-long-progress" hidden></div>
+                <div id="pf-review" class="pf-review" hidden><strong>当前任务等待你的验收</strong><p class="pf-small">演示证据：验收条件已满足，运行结果已记录。</p><div class="pf-actions"><button type="button" id="pf-approve" class="pf-primary">通过，继续下一项</button><button type="button" id="pf-revise">继续修改</button></div></div>
+                <div id="pf-blocked" class="pf-review" hidden><strong id="pf-blocked-text"></strong><div class="pf-actions"><button type="button" id="pf-unblock">已补充信息，继续</button></div></div>
+              </div>
+            </section>
+            <section id="pf-panel-handoff" role="tabpanel" aria-labelledby="pf-tab-handoff" hidden>
+              <div class="pf-section-head"><h3>最近有效交接</h3><span class="pf-badge" id="pf-handoff-age"></span></div>
+              <div class="pf-receipt" id="pf-handoff"></div>
+              <div class="pf-help" id="pf-result-note"></div>
+            </section>
+            <section id="pf-panel-history" role="tabpanel" aria-labelledby="pf-tab-history" hidden>
+              <div class="pf-section-head"><h3>执行与调度</h3><span class="pf-badge">演示记录</span></div>
+              <ol class="pf-history" id="pf-history"></ol>
+            </section>
+            <div id="pf-toast" class="pf-toast" role="status" aria-live="polite"></div>
+          </div>
+          <aside class="pf-policy" aria-label="运行规则">
+            <section>
+              <h3>运行规则</h3>
+              <label><span>运行环境</span><select id="pf-environment"><option value="continuous">稳定持续 · 结束就接力</option><option value="windowed">周期额度 · 分窗口运行</option><option value="resilient">故障重试 · 中断后再开</option></select></label>
+              <p class="pf-help" id="pf-environment-help"></p>
+              <div id="pf-window-controls" hidden>
+                <div class="pf-pair"><label><span>每隔（小时）</span><select id="pf-interval"><option value="300">5</option><option value="360">6</option></select></label><label><span>工作（分钟）</span><select id="pf-window"><option value="30">30</option><option value="60">60</option><option value="120">120</option><option value="240">240</option></select></label></div>
+                <p class="pf-help">00:00 起算 · 额度未知<br>到点关闭，下一窗口接着做</p>
+              </div>
+              <label id="pf-retry-controls" hidden><span>中断后等待（分钟）</span><select id="pf-retry"><option value="30">30</option><option value="60">60</option><option value="120">120</option></select></label>
+              <label class="pf-inline-check" id="pf-review-control"><input id="pf-needs-review" type="checkbox"><span>完成后需要我验收</span></label>
+              <p class="pf-help" id="pf-settings-note"></p>
+              <div class="pf-actions" style="margin-top:12px"><button id="pf-jump" type="button" hidden>快进至下次启动</button></div>
+            </section>
+            <section>
+              <h3>模型与能力</h3>
+              <label><span>目录来源</span><select id="pf-model-source"><option value="local">本机 Codex · 已读快照</option><option value="router">本地路由 · 演示目录</option></select></label>
+              <label><span>模型</span><select id="pf-model"></select></label>
+              <label><span>思考强度</span><select id="pf-effort"></select></label>
+              <p class="pf-help" id="pf-model-note"></p>
+              <details><summary>执行配置</summary><p class="pf-help">权限：YOLO<br>接力方式：每轮新会话<br>同项目并发：1<br>模型设置：下一轮生效</p></details>
+            </section>
+          </aside>
+        </div>
+      </main>
+    </div>
+    <section class="pf-sim" aria-label="模拟会话事件">
+      <div class="pf-sim-head"><strong>推演当前会话</strong><span class="pf-clock" id="pf-clock">演示时钟 · 第 1 天 00:00</span></div>
+      <div class="pf-sim-controls">
+        <button type="button" id="pf-incomplete">本轮未完成</button>
+        <button type="button" id="pf-complete">完成并提交结果</button>
+        <button type="button" id="pf-disconnect">模拟断线</button>
+        <button type="button" id="pf-forward">前进 1 小时</button>
+      </div>
+      <details><summary>更多事件</summary><div class="pf-sim-controls" style="margin-top:8px"><button type="button" id="pf-bad-result">结果文件损坏</button><button type="button" id="pf-missing-info">缺少需求信息</button></div></details>
+    </section>
+  </div>
+  <script>
+  (function () {
+    const root = document.getElementById('project-flow-demo');
+    const $ = id => root.querySelector('#pf-' + id);
+    const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const modelList = {
+      local:[
+        {id:'gpt-6.1-sol',name:'GPT-6.1 Sol',efforts:['low','medium','high','xhigh','max','ultra']},
+        {id:'gpt-6-astra',name:'GPT-6 Astra',efforts:['low','medium','high','xhigh','max','ultra']},
+        {id:'gpt-6-sol',name:'GPT-6 Sol',efforts:['low','medium','high','xhigh','max','ultra']},
+        {id:'gpt-6-luna',name:'GPT-6 Luna',efforts:['low','medium','high','xhigh','max']},
+        {id:'gpt-5.6-sol',name:'GPT-5.6 Sol',efforts:['low','medium','high','xhigh','max','ultra']},
+        {id:'gpt-5.6-terra',name:'GPT-5.6 Terra',efforts:['low','medium','high','xhigh','max','ultra']},
+        {id:'gpt-5.6-luna',name:'GPT-5.6 Luna',efforts:['low','medium','high','xhigh','max']},
+        {id:'gpt-5.5',name:'GPT-5.5',efforts:['low','medium','high','xhigh']}
+      ],
+      router:[
+        {id:'router/claude-example',name:'Claude · 路由示例',efforts:[]},
+        {id:'router/gemini-example',name:'Gemini · 路由示例',efforts:[]},
+        {id:'gpt-6.1-sol',name:'GPT-6.1 Sol · 路由示例',efforts:['low','medium','high']}
+      ]
+    };
+    const task = (id,title,goal,check) => ({id,title,goal,check,revision:1,status:'ready',milestones:0});
+    const base = {environment:'continuous',interval:300,window:60,retry:60,source:'local',model:'gpt-6.1-sol',effort:'high',needsReview:false,enabled:false,run:null,sequence:0,nextAt:null,cooldown:0,phase:'paused',logs:[],runs:[],handoff:null};
+    function initial() {
+      return {version:1,uiRevision:0,now:0,selected:'queue',tab:'tasks',selectedTask:'auth',drafts:{},projects:{
+        queue:Object.assign({},structuredClone(base),{id:'queue',name:'k8s-codex',kind:'queue',tasks:[
+          task('auth','统一 CLI 权限','把首次启动、续接、自动计划和故障恢复统一为 YOLO 权限。','四条路径的参数契约通过，macOS Worker 不再降级。'),
+          task('models','自动加载路由模型','复用 Codex 模型目录，让模型和思考强度随当前配置变化。','模型目录与同一配置的 CLI 一致，支持非 GPT 模型。'),
+          task('workflow','打通夜间任务队列','当前任务未完成就续接，通过完成验收后再推进下一项。','未完成不跳项；重复完成事件只启动一次后继。')
+        ]}),
+        long:Object.assign({},structuredClone(base),{id:'long',name:'持续质量改进',kind:'long',environment:'resilient',tasks:[
+          task('quality','长期质量维护','持续梳理异常、修复已确认的问题并补齐必要验证；最后更新交接和文档。','按既定范围完成：梳理异常 → 修复并验证 → 更新文档。')
+        ]})
+      }};
+    }
+    let state=initial(), message='';
+    const saved=window.openai && window.openai.widgetState;
+    function restore(snapshot) {
+      const value=snapshot && snapshot.privateContent && snapshot.privateContent.flow;
+      if(value && value.version===1 && value.projects && ['queue','long'].every(k => value.projects[k] && Array.isArray(value.projects[k].tasks) && value.projects[k].tasks.length && value.projects[k].tasks.length<=8) && Number.isFinite(value.now) && ['queue','long'].includes(value.selected)) {
+        state=structuredClone(value);
+        state.drafts=state.drafts||{};
+        if(!['tasks','handoff','history'].includes(state.tab)) state.tab='tasks';
+      }
+    }
+    restore(saved);
+    const current = () => state.projects[state.selected];
+    const focusTask = p => p.tasks.find(t=>t.id===state.selectedTask) || p.tasks[0];
+    const activeTask = p => p.run ? p.tasks.find(t=>t.id===p.run.taskId) : p.tasks.find(t=>!['done','canceled'].includes(t.status));
+    const clock = n => '第 '+(Math.floor(n/1440)+1)+' 天 '+String(Math.floor(n%1440/60)).padStart(2,'0')+':'+String(Math.floor(n%60)).padStart(2,'0');
+    const log = (p,text) => {p.logs.unshift({at:state.now,text});p.logs=p.logs.slice(0,18);};
+    function windowEligible(p,after) {
+      if(p.environment!=='windowed') return after;
+      const offset=after%p.interval;
+      return offset<p.window ? after : after+(p.interval-offset);
+    }
+    function next(p) { return windowEligible(p,Math.max(state.now,p.cooldown||0)); }
+    function dispatch(p) {
+      if(!p.enabled || p.run) return;
+      const t=activeTask(p);
+      if(!t) {p.phase='done';p.nextAt=null;return;}
+      if(t.status==='review') {p.phase='review';p.nextAt=null;return;}
+      if(t.status==='blocked') {p.phase='blocked';p.nextAt=null;return;}
+      if(t.status==='direction') {p.phase='direction';p.nextAt=null;return;}
+      const at=next(p);
+      if(at>state.now+.001) {p.phase=p.cooldown>state.now?'cooldown':'window';p.nextAt=at;return;}
+      p.sequence++;
+      p.run={number:p.sequence,taskId:t.id,revision:t.revision,started:state.now,environment:p.environment,model:p.model,effort:p.effort,deadline:p.environment==='windowed'?state.now-state.now%p.interval+p.window:null};
+      t.status='active';p.phase='working';p.nextAt=null;
+      log(p,'会话 '+p.sequence+' 已开始工作 · '+t.title+' · 目标 v'+t.revision);
+    }
+    function end(p,reason) {
+      if(!p.run)return null;
+      const r=p.run,t=p.tasks.find(t=>t.id===r.taskId);
+      p.runs.unshift(Object.assign({},r,{ended:state.now,reason}));p.runs=p.runs.slice(0,12);
+      p.run=null;if(t.status==='active')t.status='ready';
+      log(p,'会话 '+r.number+' 已结束 · '+reason);
+      return {r,t};
+    }
+    function handoff(p,t,r,text) {
+      p.handoff={at:state.now,taskId:t.id,title:t.title,revision:r.revision,run:r.number,text,next:t.status==='done'?'推进下一个任务':t.status==='review'?'等待用户验收':'核对当前工作区，继续尚未满足的验收条件'};
+    }
+    function advance(minutes) {
+      const target=state.now+minutes;
+      Object.values(state.projects).forEach(p=>{
+        if(p.run && p.run.deadline!==null && p.run.deadline<=target) {
+          const old=state.now;state.now=p.run.deadline;end(p,'工作窗口结束，已停止');log(p,'保留最近有效交接，等待下一工作窗口');state.now=old;
+        }
+      });
+      state.now=target;
+      Object.values(state.projects).forEach(dispatch);
+    }
+    function simulate(outcome) {
+      const p=current();if(!p.run)return;
+      const step=outcome==='network'?12:18;
+      if(p.run.deadline!==null && state.now+step>=p.run.deadline) {
+        advance(step);message='本轮先到工作窗口终点，任务仍未完成。';finish();return;
+      }
+      advance(step);
+      const result=end(p,outcome==='network'?'连接中断':outcome==='bad'?'结果文件损坏':outcome==='blocked'?'需要补充需求':'本轮正常结束');
+      if(!result)return;
+      const {r,t}=result;
+      if(outcome==='network') {
+        p.cooldown=state.now+(p.environment==='resilient'?p.retry:p.environment==='windowed'?60:5);
+        log(p,'已确认旧进程退出；当前任务保留，进入冷却');
+        message='中断不会推进队列。交接保留为最后一次有效版本。';
+      } else if(outcome==='bad') {
+        p.cooldown=state.now+5;log(p,'拒绝无效结果，不读取“已完成”字样推进');message='未接受完成声明，5 分钟后重做交接。';
+      } else if(outcome==='blocked') {
+        t.status='blocked';handoff(p,t,r,'当前任务缺少需要用户补充的需求。');message='队列停在当前任务，等待补充信息。';
+      } else if(t.revision!==r.revision) {
+        handoff(p,t,r,'本轮按旧目标完成部分工作，不能完成新版本目标。');log(p,'拒绝旧目标 v'+r.revision+' 完成新目标 v'+t.revision);message='目标已更新，下一会话按新版本继续。';
+      } else if(outcome==='complete' && p.kind==='long') {
+        t.milestones++;
+        if(t.milestones>=3)t.status='direction';
+        handoff(p,t,r,'已完成既定范围内的第 '+Math.min(3,t.milestones)+' 个阶段。');
+        log(p,t.status==='direction'?'既定范围已完成，等待补充长期目标':'阶段已验收，继续唯一长期任务');
+        message=t.status==='direction'?'已无剩余工作，等待新方向；不空转。':'阶段完成，继续同一个长期任务。';
+      } else if(outcome==='complete') {
+        t.status=p.needsReview?'review':'done';
+        handoff(p,t,r,'结果身份与目标版本匹配；演示验收条件通过。');
+        log(p,t.status==='review'?'自动检查通过，等待人工验收':'任务验收通过 · '+t.title);
+        message=t.status==='review'?'等待你通过后，队列才会推进。':'验收通过，下一会话选择下一项任务。';
+      } else {
+        handoff(p,t,r,'已完成部分实现，尚有验收条件未满足。');message='会话结束不等于任务完成，仍然继续当前任务。';
+      }
+      dispatch(p);
+      if(p.run && !['network','bad','blocked'].includes(outcome))log(p,'演示已省略正常接力的 10 秒间隔');
+      finish();
+    }
+    function statusInfo(p) {
+      const t=activeTask(p);
+      if(p.phase==='working')return ['正在工作 · 会话 '+p.run.number,(t?t.title:'')+' · 运行目标 v'+p.run.revision+' · 仅此任务在执行'];
+      if(p.phase==='done')return ['队列全部完成','没有待执行任务，后台不会重复启动。'];
+      if(p.phase==='review')return ['等待你验收',t.title+' · 通过后才开始下一项'];
+      if(p.phase==='blocked')return ['需要补充信息',t.title+' · 当前队列暂停推进'];
+      if(p.phase==='direction')return ['等待新方向','既定目标已完成，修改目标后继续。'];
+      if(p.phase==='window')return ['等待工作窗口',clock(p.nextAt)+' 继续「'+t.title+'」'];
+      if(p.phase==='cooldown')return ['等待恢复',clock(p.nextAt)+' 再次尝试「'+t.title+'」'];
+      return ['项目已暂停',t?'下次继续「'+t.title+'」，现有成果与队列保留。':'所有任务已完成。'];
+    }
+    function persist() {
+      if(!window.openai || !window.openai.setWidgetState)return;
+      state.uiRevision=Math.max(Date.now(),Number(state.uiRevision||0)+1);
+      let copy=structuredClone(state);
+      const bytes=value=>new TextEncoder().encode(JSON.stringify(value)).length;
+      if(bytes(copy)>14000)Object.values(copy.projects).forEach(p=>{p.logs=p.logs.slice(0,2);p.runs=p.runs.slice(0,1);});
+      if(bytes(copy)>14000)copy=null;
+      const p=current();
+      window.openai.setWidgetState({modelContent:{project:p.name,projectMode:p.kind,environment:p.environment,phase:p.phase,model:p.model,needsReview:p.needsReview},privateContent:{flow:copy}}).catch(()=>{});
+    }
+    function finish() {render();persist();}
+    function renderModels(p) {
+      const models=modelList[p.source]||modelList.local;
+      if(!models.some(m=>m.id===p.model))p.model=models[0].id;
+      $('model-source').value=p.source;
+      $('model').innerHTML=models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.name)+'</option>').join('');
+      $('model').value=p.model;
+      const m=models.find(m=>m.id===p.model);
+      if(!m.efforts.includes(p.effort))p.effort=m.efforts.includes('high')?'high':m.efforts[0]||'';
+      $('effort').innerHTML=m.efforts.length?m.efforts.map(e=>'<option value="'+esc(e)+'">'+esc(e)+'</option>').join(''):'<option value="">由路由决定</option>';
+      $('effort').value=p.effort;$('effort').disabled=!m.efforts.length;
+      $('model-note').textContent=p.source==='local'?'8 个模型 · 2026-10-18 只读快照。此原型不实时刷新。':'3 个演示模型。Claude / Gemini 选项用于展示路由体验，不代表已接通。';
+    }
+    function render() {
+      const p=current(),t=focusTask(p),info=statusInfo(p);
+      $('projects').innerHTML=Object.values(state.projects).map(x=>'<button type="button" class="pf-project" data-project="'+x.id+'" aria-pressed="'+(x.id===state.selected)+'"><strong>'+esc(x.name)+'</strong><small>'+(x.kind==='long'?'无监督 · 一个长期目标':'半监督 · 串行队列')+'</small><small>'+esc(statusInfo(x)[0])+'</small></button>').join('');
+      $('project-kind').textContent=p.kind==='long'?'长期推进 / 无监督项目':'任务队列 / 半监督项目';
+      $('project-name').textContent=p.name;
+      $('state-text').textContent=info[0];$('next-text').textContent=info[1];
+      $('status').dataset.wait=['cooldown','window','review','blocked','direction'].includes(p.phase);
+      $('run').disabled=p.enabled||p.tasks.every(x=>x.status==='done');
+      $('run').textContent=p.enabled?'已启用自动推进':p.sequence?'继续项目':'启动项目';
+      $('pause').disabled=!p.enabled;
+      $('clock').textContent='演示时钟 · '+clock(state.now);
+      root.querySelectorAll('[data-tab]').forEach(b=>{const selected=b.dataset.tab===state.tab;b.setAttribute('aria-selected',String(selected));$('panel-'+b.dataset.tab).hidden=!selected;});
+      $('task-heading').textContent=p.kind==='long'?'一个长期目标':'任务队列 · '+p.tasks.filter(x=>x.status==='done').length+'/'+p.tasks.length+' 已完成';
+      $('add').hidden=p.kind==='long';$('add').disabled=p.tasks.length>=8;
+      $('queue').hidden=p.kind==='long';
+      const names={ready:'待执行',active:'正在工作',done:'验收完成',review:'待你验收',blocked:'需补充',direction:'待新目标'};
+      $('queue').innerHTML=p.tasks.map((x,i)=>'<li class="pf-task" data-selected="'+(x.id===t.id)+'"><span class="pf-number">'+String(i+1).padStart(2,'0')+'</span><div><div class="pf-task-top"><button type="button" class="pf-task-title" data-select-task="'+esc(x.id)+'">'+esc(x.title)+'</button><span class="pf-badge" data-active="'+(x.status==='active')+'">'+(names[x.status]||x.status)+'</span></div><div class="pf-task-desc">'+esc(x.check)+'</div><div class="pf-task-foot"><small class="pf-muted">目标 v'+x.revision+'</small><span><button type="button" data-move="'+esc(x.id)+'" data-direction="-1" aria-label="上移 '+esc(x.title)+'" '+(i===0||x.status!=='ready'||p.tasks[i-1].status!=='ready'?'disabled':'')+'>上移</button> <button type="button" data-move="'+esc(x.id)+'" data-direction="1" aria-label="下移 '+esc(x.title)+'" '+(i===p.tasks.length-1||x.status!=='ready'||p.tasks[i+1].status!=='ready'?'disabled':'')+'>下移</button></span></div></div></li>').join('');
+      $('goal-label').textContent=p.kind==='long'?'长期目标':'编辑 · '+t.title;
+      const draft=state.drafts[p.id+':'+t.id];
+      $('goal').value=draft?draft.goal:t.goal;$('acceptance').value=draft?draft.check:t.check;
+      $('revision').textContent='目标 v'+t.revision+(draft?' · 尚未保存':p.run&&p.run.taskId===t.id?' · 修改在下一轮应用':'');
+      $('milestones').hidden=p.kind!=='long';
+      $('milestones').innerHTML='<strong>已完成 '+Math.min(3,t.milestones)+' / 3 个既定阶段</strong><ol class="pf-checks">'+['梳理异常','修复并验证','更新文档'].map((s,i)=>'<li>'+esc(s)+(i<t.milestones?' · 已完成':' · 待推进')+'</li>').join('')+'</ol>';
+      $('review').hidden=!p.tasks.some(x=>x.status==='review');
+      const blocked=p.tasks.find(x=>x.status==='blocked'||x.status==='direction');
+      $('blocked').hidden=!blocked;$('blocked-text').textContent=blocked&&blocked.status==='direction'?'既定目标已完成。修改长期目标后可继续。':'需要补充信息；保存目标或直接模拟已补齐。';
+      $('unblock').hidden=!!blocked&&blocked.status==='direction';
+      $('environment').value=p.environment;
+      $('environment-help').textContent={continuous:'未完成接着做，通过验收再换任务。',windowed:'任务跨窗口保留，到点收尾并等待。',resilient:'正常时持续推进，确认中断后冷却再试。'}[p.environment];
+      $('window-controls').hidden=p.environment!=='windowed';$('retry-controls').hidden=p.environment!=='resilient';
+      $('interval').value=String(p.interval);$('window').value=String(p.window);$('retry').value=String(p.retry);
+      $('needs-review').checked=p.needsReview;$('review-control').hidden=p.kind==='long';
+      $('settings-note').textContent=p.run?'更改运行环境与模型将在下一轮生效。':'运行环境与项目类型可以独立组合。';
+      $('jump').hidden=!(p.enabled && p.nextAt!==null && p.nextAt>state.now);
+      renderModels(p);
+      const h=p.handoff;
+      $('handoff-age').textContent=h?clock(h.at):'尚无记录';
+      $('handoff').textContent=h?'任务：'+h.title+'\n目标版本：v'+h.revision+' · 会话 '+h.run+'\n\n本轮进展\n'+h.text+'\n\n下一步\n'+h.next+'\n\n交接对象\n同一业务任务；下一轮读取最新目标及这份交接。':'首次执行会读取项目目标。\n\n会话结束后，这里显示最近有效交接。\n突然断线时保留上一份有效交接，不伪造新的总结。';
+      $('result-note').textContent='完成判定同时检查当前任务、目标版本、运行身份和验收条件。';
+      $('history').innerHTML=p.logs.length?p.logs.map(l=>'<li><small>'+clock(l.at)+'</small>'+esc(l.text)+'</li>').join(''):'<li class="pf-empty">启动项目后，查看每次会话和调度决定。</li>';
+      ['incomplete','complete','disconnect','bad-result','missing-info'].forEach(id=>$(id).disabled=!p.run);
+      $('toast').textContent=message;
+    }
+    $('projects').addEventListener('click',e=>{
+      const b=e.target.closest('[data-project]');if(!b)return;
+      state.selected=b.dataset.project;state.selectedTask=current().tasks[0].id;message='';$('new-form').hidden=true;finish();
+    });
+    root.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>{state.tab=b.dataset.tab;message='';finish();}));
+    $('queue').addEventListener('click',e=>{
+      const p=current(),pick=e.target.closest('[data-select-task]'),move=e.target.closest('[data-move]');
+      if(pick){state.selectedTask=pick.dataset.selectTask;message='';finish();}
+      if(move&&!move.disabled){const i=p.tasks.findIndex(t=>t.id===move.dataset.move),j=i+Number(move.dataset.direction);if(j>=0&&j<p.tasks.length&&p.tasks[i].status==='ready'&&p.tasks[j].status==='ready'){[p.tasks[i],p.tasks[j]]=[p.tasks[j],p.tasks[i]];message='待执行任务顺序已更新。';finish();}}
+    });
+    $('run').addEventListener('click',()=>{const p=current();p.enabled=true;log(p,'项目自动推进已启用');dispatch(p);message='';finish();});
+    $('pause').addEventListener('click',()=>{const p=current();p.enabled=false;end(p,'用户暂停，已模拟收尾并确认退出');p.phase='paused';p.nextAt=null;log(p,'已持久化暂停意图，不会自动重启');message='已暂停整个项目，任务和交接保留。';finish();});
+    $('save').addEventListener('click',e=>{
+      e.preventDefault();const p=current(),t=focusTask(p),goal=$('goal').value.trim(),check=$('acceptance').value.trim();
+      if(!goal||!check){message='请填写目标和完成条件。';render();return;}
+      delete state.drafts[p.id+':'+t.id];
+      if(t.goal===goal&&t.check===check){message='内容没有变化。';render();return;}
+      t.goal=goal;t.check=check;t.revision++;
+      if(['done','blocked','direction','review'].includes(t.status)){t.status='ready';t.milestones=0;}
+      log(p,'目标已更新为 v'+t.revision+' · '+t.title);
+      dispatch(p);message='已保存目标 v'+t.revision+'，正在运行的会话保留原目标快照。';finish();
+    });
+    ['goal','acceptance'].forEach(id=>$(id).addEventListener('input',()=>{
+      const p=current(),t=focusTask(p);
+      state.drafts[p.id+':'+t.id]={goal:$('goal').value,check:$('acceptance').value};
+      $('revision').textContent='目标 v'+t.revision+' · 尚未保存';
+    }));
+    $('add').addEventListener('click',()=>{$('new-form').hidden=false;$('new-title').focus();});
+    $('new-cancel').addEventListener('click',()=>{$('new-form').hidden=true;});
+    $('new-save').addEventListener('click',e=>{
+      e.preventDefault();const p=current(),title=$('new-title').value.trim(),check=$('new-check').value.trim();
+      if(!title||!check||p.tasks.length>=8)return;
+      const id='extra-'+Date.now().toString(36);p.tasks.push(task(id,title,title,check));state.selectedTask=id;$('new-form').reset();$('new-form').hidden=true;
+      log(p,'已加入队列 · '+title);dispatch(p);message='已加入队列，自动继承项目运行规则。';finish();
+    });
+    ['new-title','new-check'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('new-save').click();}}));
+    $('acceptance').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('save').click();}});
+    function changeSetting(key,value) {const p=current();p[key]=value;if(!p.run)dispatch(p);message='设置已保存'+(p.run?'，下一轮生效。':'。');finish();}
+    $('environment').addEventListener('change',e=>changeSetting('environment',e.target.value));
+    $('interval').addEventListener('change',e=>changeSetting('interval',Number(e.target.value)));
+    $('window').addEventListener('change',e=>changeSetting('window',Number(e.target.value)));
+    $('retry').addEventListener('change',e=>changeSetting('retry',Number(e.target.value)));
+    $('needs-review').addEventListener('change',e=>changeSetting('needsReview',e.target.checked));
+    $('model-source').addEventListener('change',e=>{const p=current();p.source=e.target.value;p.model=modelList[p.source][0].id;message=p.source==='router'?'已切换到路由示例目录。':'已切换到本机读取的目录快照。';finish();});
+    $('model').addEventListener('change',e=>changeSetting('model',e.target.value));
+    $('effort').addEventListener('change',e=>changeSetting('effort',e.target.value));
+    $('incomplete').addEventListener('click',()=>simulate('incomplete'));
+    $('complete').addEventListener('click',()=>simulate('complete'));
+    $('disconnect').addEventListener('click',()=>simulate('network'));
+    $('bad-result').addEventListener('click',()=>simulate('bad'));
+    $('missing-info').addEventListener('click',()=>simulate('blocked'));
+    $('forward').addEventListener('click',()=>{advance(60);message='时钟已前进 1 小时，重新检查允许启动的项目。';finish();});
+    $('jump').addEventListener('click',()=>{const at=current().nextAt;if(at!==null){advance(Math.max(0,at-state.now));message='已到计划启动时间，继续原任务。';finish();}});
+    $('approve').addEventListener('click',()=>{const p=current(),t=p.tasks.find(x=>x.status==='review');if(t){t.status='done';log(p,'人工验收通过 · '+t.title);dispatch(p);message='已验收，按当前时间规则推进下一项。';finish();}});
+    $('revise').addEventListener('click',()=>{const p=current(),t=p.tasks.find(x=>x.status==='review');if(t){t.status='ready';t.revision++;state.selectedTask=t.id;log(p,'要求修改 · '+t.title);dispatch(p);message='同一任务继续修改。';finish();}});
+    $('unblock').addEventListener('click',()=>{const p=current(),t=p.tasks.find(x=>x.status==='blocked');if(t){t.status='ready';t.revision++;log(p,'需求已补齐');dispatch(p);message='继续当前任务。';finish();}});
+    window.addEventListener('openai:set_globals',event=>{
+      const value=event.detail&&event.detail.globals&&event.detail.globals.widgetState;
+      const flow=value&&value.privateContent&&value.privateContent.flow;
+      if(flow&&Number(flow.uiRevision||0)>Number(state.uiRevision||0)){restore(value);render();}
+    });
+    render();
+    if(globalThis.Tweak){
+      const design={compact:false};
+      const tweak=new Tweak({container:root,onChange:()=>{root.style.setProperty('--pf-space',design.compact?'12px':'18px');root.querySelector('.pf-heading').style.paddingTop=design.compact?'16px':'24px';root.querySelector('.pf-heading').style.paddingBottom=design.compact?'12px':'18px';}});
+      tweak.addToggle(design,'compact',{label:'紧凑项目标题'});
+    }
+  })();
+  </script>
+</div>

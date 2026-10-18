@@ -92,46 +92,16 @@ def add_secret_env(container: dict[str, Any], env_name: str, secret_name: str, k
 
 
 def recovery_command(command: str, session_id: str | None = None, *, windows: bool = False) -> str:
-    stripped = command.strip()
-    try:
-        argv = command_argv(stripped, windows=windows)
-    except ValueError:
-        return stripped
-    if len(argv) < 2 or argv[1] != "exec" or (ntpath.basename(argv[0]).lower() if windows else argv[0]) not in ({"codex", "codex.exe", "codex.cmd", "codex.ps1"} if windows else {"codex"}):
-        return stripped
-
-    resume = [
-        argv[0],
-        "exec",
-        "resume",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--skip-git-repo-check",
-    ]
-    args = argv[2:]
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--json":
-            resume.append(arg)
-        if arg in {"-m", "--model"} and index + 1 < len(args):
-            resume.extend(["--model", args[index + 1]])
-            index += 2
-            continue
-        if arg.startswith("--model="):
-            resume.extend(["--model", arg.split("=", 1)[1]])
-        elif arg in {"-c", "--config"} and index + 1 < len(args):
-            resume.extend(["--config", args[index + 1]])
-            index += 2
-            continue
-        elif arg.startswith("--config="):
-            resume.extend(["--config", arg.split("=", 1)[1]])
-        index += 1
-
+    from .codex_adapter.launch import build_managed_argv, is_codex_argv, resume_argv
+    argv = command_argv(command.strip(), windows=windows)
+    if not is_codex_argv(argv):
+        return command.strip()
+    # No known CLI identity means a new session, never another task's --last.
     if session_id:
-        resume.extend([session_id, "-"])
+        argv = resume_argv(argv, session_id, windows=windows)
     else:
-        resume.extend(["--last", "-"])
-    return join_command(resume, windows=windows)
+        argv = build_managed_argv(argv, windows=windows)
+    return join_command(argv, windows=windows)
 
 
 def _string_map(value: Any) -> dict[str, str]:
@@ -180,7 +150,8 @@ def build_pod_manifest(task: Task, settings: Settings) -> dict[str, Any]:
 
     pod_name = task.pod_name or f"codex-{safe_name(task.title)}-{task.id[:8]}"
     command = task_command(task, settings)
-    resume_command = recovery_command(command)
+    from .workbench import resumable_session
+    resume_command = recovery_command(command, resumable_session(task) or None)
     github_bootstrap = 'git config --global --add safe.directory /workspace || true; if [ -n "${GITHUB_TOKEN:-}" ]; then git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/" || true; fi; if ! command -v gh >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1; then apt-get update >/dev/null 2>&1 && apt-get install -y --no-install-recommends gh openssh-client >/dev/null 2>&1 || true; fi; '
     prepare_codex_home = 'if [ -n "${CODEX_CONFIG_SOURCE_DIR:-}" ]; then mkdir -p "$CODEX_HOME"; for item in config.toml auth.json; do if [ -e "$CODEX_CONFIG_SOURCE_DIR/$item" ]; then cp -a "$CODEX_CONFIG_SOURCE_DIR/$item" "$CODEX_HOME/$item"; fi; done; chmod -R u+rwX "$CODEX_HOME" 2>/dev/null || true; fi; '
     run_script = f'{github_bootstrap}{prepare_codex_home}cd "$CODEX_WORKDIR" && if [ "${{CODEX_RECOVERY_RESTART:-0}}" = "1" ]; then printf \'%s\\n\' "$CODEX_RECOVERY_RESUME_COMMAND" | {resume_command}; else printf \'%s\\n\' "$CODEX_PROMPT" | {command}; fi'

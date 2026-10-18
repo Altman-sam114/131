@@ -161,7 +161,8 @@ class WorkbenchTests(unittest.TestCase):
         metadata = data['task']['metadata']
         self.assertEqual(metadata['model'], 'gpt-5.6-sol')
         self.assertIn('--model gpt-5.6-sol', metadata['command'])
-        self.assertIn('model_reasoning_effort="medium"', metadata['command'])
+        self.assertNotIn('model_reasoning_effort=', metadata['command'])
+        self.assertIn('--yolo', metadata['command'])
         task = self.task(run_for_seconds=60)
         origin = task['metadata']['runtime']['first_started_at']
         code, data = self.api(f"/api/tasks/{task['id']}/control", {'run_for_seconds':120}, 'PATCH')

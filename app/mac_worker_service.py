@@ -21,11 +21,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
+from .codex_adapter.launch import build_managed_argv, execution_context_snapshot, is_codex_argv
+from .platform_compat import command_argv, join_command
 
 
 TERMINAL_WORKER_STATES = {"succeeded", "failed", "canceled"}
 WORKER_API_VERSION = 2
-WORKER_CAPABILITIES = ("dynamic_roots", "terminal_view")
+WORKER_CAPABILITIES = ("model_catalog", "dynamic_roots", "terminal_view")
 
 
 @dataclass
@@ -37,6 +39,8 @@ class WorkerTask:
     command: str
     workspace: str
     env: dict[str, str]
+    argv: list[str] | None = None
+    execution_context: dict[str, Any] = field(default_factory=dict)
     terminal_mode: bool = False
     log_seq: int = 0
     attempt: int = 1
@@ -55,18 +59,35 @@ class WorkerTask:
         self.logs.append({"seq": self.log_seq, "timestamp": time.time(), "message": message[:32768]})
         self.logs[:] = self.logs[-80:]
 
+    def process_tree_stopped(self) -> bool:
+        if self.state not in TERMINAL_WORKER_STATES or self.exit_code is None:
+            return False
+        if self.pid in {None, os.getpid()}:
+            return True  # launch failed before spawn, or the deterministic mock
+        if self.process and self.process.poll() is None:
+            return False
+        try:
+            os.killpg(self.pid, 0)
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OSError):
+            return False
+        return False
+
     def snapshot(self, after: int = 0) -> dict[str, Any]:
         return {
             "id": self.id,
             "title": self.title,
             "state": self.state,
             "exit_code": self.exit_code,
+            "process_stopped": self.process_tree_stopped(),
             "pid": self.pid,
             "session_id": self.session_id,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "logs": [item for item in self.logs if int(item["seq"]) > after],
             "next_cursor": self.log_seq,
+            "execution_context": self.execution_context,
         }
 
 
@@ -77,6 +98,8 @@ class WorkerRegistry:
         self.tasks: dict[str, WorkerTask] = {}
         self.attempts: dict[str, int] = {}
         self.lock = threading.RLock()
+        from .codex_adapter.catalog import CatalogService, simulator_catalog
+        self.catalog = CatalogService(discoverer=simulator_catalog if mock else None)
 
     def _workspace(self, value: str) -> str:
         if not value:
@@ -87,6 +110,21 @@ class WorkerRegistry:
         if not path.exists() or not path.is_dir():
             raise ValueError(f"workspace does not exist: {path}")
         return str(path)
+
+    def models(self, payload):
+        from .codex_adapter.catalog import build_catalog_context
+        workspace = self._workspace(str(payload.get("cwd") or ""))
+        context = build_catalog_context(binary=payload.get("binary") or "codex", cwd=workspace,
+                                        codex_home=payload.get("codex_home") or None,
+                                        env=payload.get("env") or {}, profile=payload.get("profile"),
+                                        overrides=payload.get("overrides") or [])
+        if context.profile:
+            from dataclasses import replace
+            argv = [context.binary, '--profile', context.profile, 'app-server', '--listen', 'stdio://']
+            for value in context.overrides:
+                argv.extend(['-c', value])
+            context = replace(context, discovery_argv=tuple(argv))
+        return self.catalog.get(context, force=bool(payload.get("force")), include_hidden=True)
 
     def allow_root(self, value: str) -> Path:
         path = Path(str(value or "")).expanduser().resolve()
@@ -105,12 +143,22 @@ class WorkerRegistry:
             existing = self.tasks.get(task_id)
             if existing and existing.state not in TERMINAL_WORKER_STATES:
                 return existing
+            command = str(payload.get("command") or "").strip()
+            supplied_argv = payload.get("argv")
+            argv = [str(item) for item in supplied_argv] if isinstance(supplied_argv, list) and supplied_argv else command_argv(command)
+            direct_argv = argv if isinstance(supplied_argv, list) and supplied_argv else None
+            if payload.get("managed", True) and is_codex_argv(argv):
+                direct_argv = build_managed_argv(argv, reasoning_effort=payload.get("reasoning_effort"),
+                                                 fast_mode=bool(payload.get("fast_mode")),
+                                                 model_capabilities=payload.get("model_capabilities"))
+                command = join_command(direct_argv)
             task = WorkerTask(
                 id=task_id,
                 title=str(payload.get("title") or task_id),
                 prompt=str(payload.get("prompt") or ""),
                 stdin_text=str(payload.get("stdin") if payload.get("stdin") is not None else payload.get("prompt") or ""),
-                command=str(payload.get("command") or "").strip(),
+                command=command,
+                argv=direct_argv,
                 workspace=self._workspace(str(payload.get("workspace") or "")),
                 env={str(key): str(value) for key, value in (payload.get("env") or {}).items()},
                 terminal_mode=bool(payload.get("terminal_mode")),
@@ -171,6 +219,7 @@ class WorkerRegistry:
         env["CODEX_PROMPT"] = task.prompt
         env["CODEX_WORKDIR"] = task.workspace
         env["CODEX_TASK_ID"] = task.id
+        task.execution_context = execution_context_snapshot(task.argv or command_argv(task.command), cwd=task.workspace, env=env)
         try:
             if task.terminal_mode:
                 pid, master = spawn_pty(task.command + " -- " + shlex.quote(task.prompt), cwd=task.workspace, env=env)
@@ -183,7 +232,7 @@ class WorkerRegistry:
                 self._finish(task, code)
                 return
             process = subprocess.Popen(
-                ["/bin/zsh", "-lc", task.command],
+                task.argv if task.argv else ["/bin/zsh", "-lc", task.command],
                 text=True,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -305,6 +354,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "active_tasks": sum(1 for task in self.server.registry.tasks.values() if task.state == "running"),
                     "allowed_roots": [str(path) for path in self.server.registry.allowed_roots],
                 })
+                return
+            if method == "POST" and parsed.path == "/v1/models":
+                self._json(HTTPStatus.OK, self.server.registry.models(self._read_json()))
                 return
             if method == "POST" and parsed.path == "/v1/tasks":
                 task = self.server.registry.start(self._read_json())

@@ -183,7 +183,7 @@ function setView(name, options = {}) {
   history.replaceState(null,'','#'+name);
   window.scrollTo(0,0);
   document.dispatchEvent(new CustomEvent('fleet:view', {detail:name}));
-  const extraTitles = {projects:'项目与会话', prompts:'提示词库', terminal:'CLI 实时查看器', automations:'自动任务'};
+  const extraTitles = {orchestration:'项目工作台', projects:'项目与会话', prompts:'提示词库', terminal:'CLI 实时查看器', automations:'自动任务'};
   if (extraTitles[name]) $('#current-page').textContent = extraTitles[name];
 }
 
@@ -288,6 +288,7 @@ async function loadConfig() {
   renderSelectUsers();
   await refreshGitAccounts().catch(() => {});
   renderGitAccountSelects();
+  window.CodexCatalog?.refresh();
   $('#cluster-meta').textContent = `${cfg.mode === 'simulator' ? '模拟环境 · 数据不代表真实上游负载' : cfg.mode} · ${cfg.namespace}`;
   $('#workspace-mode').textContent = cfg.mode === 'simulator' ? '模拟环境' : cfg.mode.toUpperCase();
   $('#command-input').value = state.settings.default_command || cfg.default_command;
@@ -2344,7 +2345,7 @@ function addLocalImportPaths(paths) {
 }
 
 function localModelOptions(selected) {
-  const models = ['gpt-5.6-luna', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', '5.5', '5.4', '5.4mini'];
+  const models = [...new Set([...(window.CodexCatalog?.models||[]).map(m=>m.model),...(selected?[selected]:[])])];
   return models.map((model) => `<option value="${model}"${model === selected ? ' selected' : ''}>${model}</option>`).join('');
 }
 
@@ -2846,7 +2847,7 @@ async function initialize() {
     await loadConfig();
     setSettingsTab(state.settingsTab);
     const requested=location.hash.slice(1);
-    setView(document.getElementById('view-'+requested)?requested:'tasks');
+    setView(document.getElementById('view-'+requested)?requested:'orchestration');
     await poll();
   } catch (err) {
     $('#connection-banner').hidden = false;

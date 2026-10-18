@@ -276,28 +276,33 @@ const taskWorkbench = (() => {
     $b('bench-prompt-studio').close();
   }catch(err){$b('bench-studio-error').textContent=err.message;}}
   $b('bench-studio-save').onclick=()=>saveStudio();$b('bench-goal-apply').onclick=()=>saveStudio(true);
-  const effortValues=['low','medium','high','xhigh','max','ultra'];
+  let effortValues=[];
   const effortLabels={low:'Low',medium:'Medium',high:'High',xhigh:'Extra High',max:'Max',ultra:'Ultra'};
-  const modelLabels={'gpt-5.6-luna':'gpt-5.6-luna','gpt-6-astra':'gpt-6-astra','gpt-6.1-sol':'gpt-6.1-sol','gpt-6-sol':'gpt-6-sol','gpt-6-luna':'gpt-6-luna','gpt-5.6-sol':'gpt-5.6-sol','gpt-5.6-terra':'gpt-5.6-terra','5.5':'gpt-5.5','5.4':'gpt-5.4','5.4mini':'gpt-5.4mini'};
+  let modelLabels={};
   function syncSettingPicker(){
     const model=$b('bench-model'), effort=$b('bench-effort');
     if(!model||!effort)return;
-    const modelName=modelLabels[model.value]||model.value||'gpt-5.6-luna';
+    const modelName=modelLabels[model.value]||model.value||'Codex 默认模型';
     $b('bench-model-trigger').textContent=modelName+'⌄';
-    $b('bench-effort-trigger').textContent=(effortLabels[effort.value]||'High')+'⌄';
+    $b('bench-effort-trigger').textContent=(effortLabels[effort.value]||effort.value||'模型默认值')+'⌄';
+    effortValues=['',...(window.CodexCatalog?.efforts(model.value)||[])];
+    $b('bench-effort-range').max=Math.max(0,effortValues.length-1);$b('bench-effort-range').disabled=effortValues.length<=1;
+    document.querySelector('.bench-effort-scale').textContent=effortValues.filter(Boolean).join(' · ')||'当前模型未声明强度';
     const index=Math.max(0,effortValues.indexOf(effort.value));
-    $b('bench-effort-range').value=index;$b('bench-effort-value').textContent=effortLabels[effort.value]||'High';
+    $b('bench-effort-range').value=index;$b('bench-effort-value').textContent=effortLabels[effort.value]||effort.value||'模型默认值';
     document.querySelectorAll('#bench-model-options button').forEach(button=>button.classList.toggle('selected',button.dataset.model===model.value));
   }
   function closeSettingPicker(){const popover=$b('bench-settings-popover');popover.hidden=true;$b('bench-model-trigger').setAttribute('aria-expanded','false');$b('bench-effort-trigger').setAttribute('aria-expanded','false');}
   function toggleSettingPicker(){const popover=$b('bench-settings-popover'),open=popover.hidden;popover.hidden=!open;$b('bench-model-trigger').setAttribute('aria-expanded',String(open));$b('bench-effort-trigger').setAttribute('aria-expanded',String(open));if(open)syncSettingPicker();}
   const modelOptions=$b('bench-model-options');
-  modelOptions.innerHTML=Object.entries(modelLabels).map(([value,label])=>`<button type="button" data-model="${e(value)}"><span>${e(label)}</span><i>›</i></button>`).join('');
+  const renderCatalogOptions=()=>{modelLabels=Object.fromEntries((window.CodexCatalog?.models||[]).map(m=>[m.model,m.name]));modelOptions.innerHTML=Object.entries(modelLabels).map(([value,label])=>`<button type="button" data-model="${e(value)}"><span>${e(label)}</span><i>›</i></button>`).join('');syncSettingPicker();};
+  document.addEventListener('codex:catalog',renderCatalogOptions);renderCatalogOptions();
   $b('bench-model-trigger').onclick=toggleSettingPicker;$b('bench-effort-trigger').onclick=toggleSettingPicker;$b('bench-settings-close').onclick=closeSettingPicker;
   modelOptions.addEventListener('click',event=>{const button=event.target.closest('[data-model]');if(!button)return;$b('bench-model').value=button.dataset.model;$b('bench-model').dispatchEvent(new Event('change',{bubbles:true}));syncSettingPicker();});
-  $b('bench-effort-range').oninput=()=>{$b('bench-effort').value=effortValues[Number($b('bench-effort-range').value)]||'high';$b('bench-effort').dispatchEvent(new Event('change',{bubbles:true}));syncSettingPicker();};
+  $b('bench-effort-range').oninput=()=>{$b('bench-effort').value=effortValues[Number($b('bench-effort-range').value)]||'';$b('bench-effort').dispatchEvent(new Event('change',{bubbles:true}));syncSettingPicker();};
   document.addEventListener('click',event=>{if(!$b('bench-settings-popover').hidden&&!event.target.closest('#bench-settings-popover,#bench-model-trigger,#bench-effort-trigger'))closeSettingPicker();});
   for(const id of ['bench-model','bench-effort'])$b(id).onchange=()=>{
+    if(id==='bench-model')window.CodexCatalog?.tune('bench-model','bench-effort');
     syncSettingPicker();
     if(selected?.status==='pending'){
       const taskId=selected.id, config={model:$b('bench-model').value,reasoning_effort:$b('bench-effort').value};

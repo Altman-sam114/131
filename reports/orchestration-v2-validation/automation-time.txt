@@ -1,0 +1,15 @@
+✔ wall times round-trip across fractional and negative offsets (5.600417ms)
+✔ DST gaps are rejected and repeated hours pick their first occurrence (2.87175ms)
+✔ quick times are always in the future and use the selected timezone (1.495ms)
+✔ choosing a past calendar day does not silently schedule today (0.774583ms)
+✔ weekly reschedule shifts weekdays without dropping other settings (2.87375ms)
+✔ rescheduling cannot cross the plan deadline or use a past time (0.17075ms)
+✔ batch reordering exchanges task contents but retains chronological slots (0.185125ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 20.092834

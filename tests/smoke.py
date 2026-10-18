@@ -266,7 +266,8 @@ def test_local_mac_worker_and_webui_chain() -> None:
             success = wait_for(store, success.id, {'succeeded', 'failed'}, timeout=3)
             assert success.status == 'succeeded', success.to_dict()
             assert success.session_id and success.metadata['runtime']['backend'] == 'local-mac'
-            assert '--sandbox workspace-write' in success.metadata['command']
+            assert '--yolo' in success.metadata['command']
+            assert '--sandbox' not in success.metadata['command']
             assert 'danger-full-access' not in success.metadata['command']
             assert success.metadata['runtime']['exit_code'] == 0
             assert any('mock task completed' in event.message for event in success.events)
@@ -314,7 +315,8 @@ def test_local_mac_worker_and_webui_chain() -> None:
                 base = f'http://127.0.0.1:{api_server.server_address[1]}'
                 cfg = http_json(base, '/api/config')
                 assert cfg['mode'] == 'local-mac'
-                assert '--sandbox workspace-write' in cfg['default_command']
+                assert '--yolo' in cfg['default_command']
+                assert '--sandbox' not in cfg['default_command']
                 assert 'danger-full-access' not in cfg['default_command']
                 assert cfg['mac_worker']['ok'] is True and cfg['mac_worker']['mock'] is True
                 assert cfg['mac_worker']['api_version'] == 2
@@ -334,7 +336,7 @@ def test_local_mac_worker_and_webui_chain() -> None:
                 assert Path(chosen['path']) == outside.resolve()
                 assert chosen['paths'] == [str(outside.resolve()), str(existing_local.resolve())]
                 assert outside.resolve() in worker.registry.allowed_roots
-                chosen_import = http_json(base, '/api/tasks/import-local', 'POST', {'project_dir': str(outside)})['task']
+                chosen_import = http_json(base, '/api/tasks/import-local', 'POST', {'project_dir': str(outside), 'session_id': 'fixture-outside-session'})['task']
                 assert Path(chosen_import['metadata']['workspace']['project_dir']) == outside.resolve()
 
                 legacy_folder = root / 'legacy-worker-folder'
@@ -385,6 +387,7 @@ def test_local_mac_worker_and_webui_chain() -> None:
                     'project_dir': str(existing_local),
                     'model': 'gpt-5.6-luna',
                     'reasoning_effort': 'low',
+                    'session_id': 'fixture-import-session',
                     'fast_mode': True,
                 })['task']
                 assert imported['prompt'] == '/goal resume'
@@ -392,11 +395,11 @@ def test_local_mac_worker_and_webui_chain() -> None:
                 assert imported['metadata']['resume_latest'] is True
                 assert Path(imported['metadata']['local_source_path']) == existing_local.resolve()
                 assert Path(imported['metadata']['workspace']['project_dir']) == existing_local.resolve()
-                assert 'exec resume' in imported['metadata']['command'] and '--last' in imported['metadata']['command']
-                assert imported['metadata']['command'].index('service_tier') < imported['metadata']['command'].index('--last')
+                assert 'exec resume' in imported['metadata']['command'] and '--last' not in imported['metadata']['command']
+                assert 'fixture-import-session' in imported['metadata']['command']
                 assert 'gpt-5.6-luna' in imported['metadata']['command']
-                assert 'model_reasoning_effort="low"' in imported['metadata']['command']
-                assert 'service_tier="fast"' in imported['metadata']['command']
+                assert 'model_reasoning_effort=' not in imported['metadata']['command']
+                assert 'service_tier=' not in imported['metadata']['command']
                 deadline = time.time() + 3
                 while time.time() < deadline:
                     imported = http_json(base, f"/api/tasks/{imported['id']}")['task']
@@ -629,6 +632,7 @@ def test_latest_models_reasoning_fast_and_mac_modes() -> None:
         'gpt-5.6-luna',
         'low',
         True,
+        model_capabilities={'supportedReasoningEfforts': [{'reasoningEffort': 'low'}], 'serviceTiers': ['fast']},
     )
     assert '--model gpt-5.6-luna' in command
     assert 'model_reasoning_effort="low"' in command
@@ -763,8 +767,9 @@ def test_local_win_native_beast_recovery_chain() -> None:
         assert win_settings['auto_recover_enabled'] is True
 
         managed = manager.create_task_record({'title': 'win-managed', 'prompt': 'hello', 'workspace': {'project_dir': str(workspace)}})
-        assert '--sandbox danger-full-access' in managed.metadata['command']
-        assert "model_reasoning_effort" in managed.metadata['command']
+        assert '--yolo' in managed.metadata['command']
+        assert '--sandbox' not in managed.metadata['command']
+        assert "model_reasoning_effort" not in managed.metadata['command']
         assert "'model_reasoning_effort" not in managed.metadata['command']
 
         success = manager.create_and_start({
@@ -872,13 +877,15 @@ def test_local_win_native_beast_recovery_chain() -> None:
 
 def test_recovery_command_keeps_supported_exec_flags() -> None:
     command = "codex exec --sandbox danger-full-access --skip-git-repo-check --model gpt-5.5 --config 'model_reasoning_effort=\"high\"'"
-    recovered = recovery_command(command)
+    recovered = recovery_command(command, 'fixture/session:resume')
     assert recovered.startswith('codex exec resume ')
-    assert '--dangerously-bypass-approvals-and-sandbox' in recovered
+    assert '--yolo' in recovered
+    assert '--sandbox' not in recovered
     assert '--skip-git-repo-check' in recovered
     assert '--model gpt-5.5' in recovered
-    assert '--config' in recovered and 'model_reasoning_effort="high"' in recovered
-    assert recovered.endswith(' --last -')
+    assert 'model_reasoning_effort=' not in recovered
+    assert recovered.endswith(' fixture/session:resume -')
+    assert '--last' not in recovered
 
 
 def test_watchdog_detects_stale_subagent_goal_signal() -> None:

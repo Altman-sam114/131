@@ -1,0 +1,21 @@
+{
+  "python_compileall": "passed",
+  "javascript_syntax": "passed",
+  "git_diff_check": "passed",
+  "unit_tests": {
+    "total": 155,
+    "passed": 154,
+    "skipped": 1,
+    "skip_reason": "Windows native ConPTY requires Windows host"
+  },
+  "smoke_functions": 29,
+  "time_tests": 7,
+  "browser_groups": 17,
+  "real_model_calls": 0,
+  "real_codex_programming_sessions": 0,
+  "billing_probes": 0,
+  "subagents_created": 0,
+  "production_data_modified": false,
+  "date": "2026-10-18",
+  "timezone": "Asia/Taipei"
+}

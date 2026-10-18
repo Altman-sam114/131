@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import ntpath
 import platform
 import queue
 import shlex
@@ -14,6 +13,8 @@ import time
 from uuid import uuid4
 
 from .workbench import resumable_session
+from .codex_adapter.launch import build_managed_argv, managed_command, is_codex_argv, execution_context_snapshot, safe_argv
+from .codex_adapter.events import normalize_event
 from .platform_compat import command_argv, join_command, windows_process_argv
 from .config import Settings
 from .kubernetes import KubectlRunner, manifest_json, recovery_command
@@ -72,81 +73,22 @@ def mapped_model(value: str | None) -> str:
     return MODEL_NAME_MAP.get(raw, raw)
 
 
-def managed_codex_command(command: str, model: str | None, reasoning_effort: str | None = "high", fast_mode: bool = False, *, windows: bool = False) -> str:
-    result = command.strip()
-    if not result:
-        return result
-    effort = str(reasoning_effort or "high").lower()
-    if effort not in REASONING_EFFORTS:
-        effort = "high"
-    service_tier = "fast" if fast_mode else "default"
-    try:
-        argv = command_argv(result, windows=windows)
-    except ValueError:
-        return result
-    if not argv or (ntpath.basename(argv[0]).lower() if windows else argv[0]) not in ({"codex", "codex.exe", "codex.cmd", "codex.ps1"} if windows else {"codex"}):
-        return result
-
-    cleaned: list[str] = []
-    index = 0
-    while index < len(argv):
-        arg = argv[index]
-        if arg in {"-m", "--model"} and index + 1 < len(argv):
-            index += 2
-            continue
-        if arg.startswith("--model="):
-            index += 1
-            continue
-        if arg in {"-c", "--config"} and index + 1 < len(argv):
-            config_value = argv[index + 1]
-            if config_value.startswith(("model_reasoning_effort=", "service_tier=")):
-                index += 2
-                continue
-        if arg.startswith(("--config=model_reasoning_effort=", "--config=service_tier=")):
-            index += 1
-            continue
-        cleaned.append(arg)
-        index += 1
-    argv = cleaned
-    is_exec = len(argv) >= 2 and argv[1] == "exec"
-    is_resume = len(argv) >= 3 and argv[1:3] == ["exec", "resume"]
-    tuning_args = [
-        "--model", mapped_model(model),
-        "--config", f'model_reasoning_effort="{effort}"',
-        "--config", f'service_tier="{service_tier}"',
-    ]
-    if is_resume:
-        insert_at = argv.index("--last") if "--last" in argv else argv.index("-") if "-" in argv else len(argv)
-        argv[insert_at:insert_at] = tuning_args
-    else:
-        argv.extend(tuning_args)
-
-    if is_exec:
-        if "--json" not in argv:
-            argv.append("--json")
-        if "--skip-git-repo-check" not in argv:
-            argv.append("--skip-git-repo-check")
-        if is_resume:
-            if "--dangerously-bypass-approvals-and-sandbox" not in argv:
-                argv.append("--dangerously-bypass-approvals-and-sandbox")
-        elif "--sandbox" not in argv and "--dangerously-bypass-approvals-and-sandbox" not in argv:
-            argv.extend(["--sandbox", "danger-full-access"])
-    else:
-        if "--ask-for-approval" not in argv:
-            argv.extend(["--ask-for-approval", "never"])
-        if "--sandbox" not in argv and "--dangerously-bypass-approvals-and-sandbox" not in argv:
-            argv.extend(["--sandbox", "danger-full-access"])
-    return join_command(argv, windows=windows)
+def managed_codex_command(command: str, model: str | None, reasoning_effort: str | None = None, fast_mode: bool = False, *, windows: bool = False, model_capabilities: dict | None = None) -> str:
+    return managed_command(command, mapped_model(model) if model else None, reasoning_effort, fast_mode,
+                           windows=windows, model_capabilities=model_capabilities)
 
 
 def local_mac_codex_command(command: str) -> str:
-    """Keep the native macOS runner inside Codex's workspace Seatbelt profile."""
-    if command.startswith("codex ") or command == "codex":
-        if command.startswith("codex exec resume"):
-            return command.replace("--dangerously-bypass-approvals-and-sandbox", "").replace("  ", " ").strip()
-        command = command.replace("--dangerously-bypass-approvals-and-sandbox", "--sandbox workspace-write")
-        return command.replace("--sandbox danger-full-access", "--sandbox workspace-write")
-    return command
+    """The Worker uses the same permission policy as every managed backend."""
+    return managed_command(command)
+
+
+def orchestrator_owned(task: Task) -> bool:
+    return task.metadata.get("controller_owner") == "project_orchestrator"
+
+
+def legacy_auto_restart(task: Task) -> bool:
+    return not orchestrator_owned(task) and bool(task.metadata.get("auto_restart", True))
 
 
 def windows_command_line(command: str) -> str:
@@ -162,13 +104,15 @@ def default_resume_command(prompt: str) -> str:
 
 
 def is_continuous_goal_task(task: Task) -> bool:
+    if orchestrator_owned(task):
+        return False
     prompt = task.prompt.lower()
     resume_command = str(task.metadata.get("resume_command") or "").lower()
     imported = bool(task.metadata.get("imported_local_task") or task.metadata.get("resume_latest"))
     default_enabled = (
         "/goal" in prompt
         or resume_command.startswith("/goal")
-        or (imported and bool(task.metadata.get("auto_restart", True)))
+        or (imported and bool(legacy_auto_restart(task)))
     )
     return bool(task.metadata.get("auto_continue_goal", default_enabled)) and (default_enabled or bool(task.metadata.get("goal")))
 
@@ -207,23 +151,27 @@ class TaskManager:
             if task.status != 'pending':
                 raise ValueError('任务已启动，模型与推理强度请用于下一轮')
             model = str(data.get('model') or task.metadata.get('model') or 'gpt-5.6-luna')
-            effort = str(data.get('reasoning_effort') or task.metadata.get('reasoning_effort') or 'high')
-            if effort not in REASONING_EFFORTS:
+            effort = str(data.get('reasoning_effort') or task.metadata.get('reasoning_effort') or '')
+            if len(effort) > 120 or any(ord(char) < 32 for char in effort):
                 raise ValueError('不支持的推理强度')
             metadata = {'model': model, 'model_name': mapped_model(model), 'reasoning_effort': effort}
             if task.metadata.get('managed', True):
                 metadata['command'] = managed_codex_command(
                     str(task.metadata.get('command') or self.settings.default_command),
-                    model, effort, bool(task.metadata.get('fast_mode')), windows=self.settings.mode == 'local-win')
+                    model, effort, bool(task.metadata.get('fast_mode')), windows=self.settings.mode == 'local-win',
+                    model_capabilities=task.metadata.get('model_capabilities'))
+                updated_argv = command_argv(metadata['command'], windows=self.settings.mode == 'local-win')
+                if is_codex_argv(updated_argv):
+                    metadata['managed_argv'] = updated_argv
             return self.store.patch_task(task_id, metadata=metadata)
 
     def create_task_record(self, data: dict) -> Task:
         title = str(data.get("title") or data.get("name") or "untitled")
         prompt = str(data.get("prompt") or "")
-        model = str(data.get("model") or "gpt-5.6-luna")
-        reasoning_effort = str(data.get("reasoning_effort") or "high").lower()
-        if reasoning_effort not in REASONING_EFFORTS:
-            reasoning_effort = "high"
+        model = str(data.get("model") or ("" if data.get("controller_owner") == "project_orchestrator" else "gpt-5.6-luna"))
+        reasoning_effort = str(data.get("reasoning_effort") or "")
+        if len(reasoning_effort) > 120 or any(ord(char) < 32 for char in reasoning_effort):
+            raise ValueError('不支持的推理强度')
         fast_mode = bool(data.get("fast_mode", False))
         managed = bool(data.get("managed", True))
         command = str(data.get("command") or self.settings.default_command)
@@ -235,10 +183,8 @@ class TaskManager:
         if terminal_mode and self.settings.mode == "local" and self.settings.docker_mode_enabled:
             raise ValueError("PTY execution requires native local mode, not Docker")
         if managed:
-            command = managed_codex_command(command, model, reasoning_effort, fast_mode, windows=self.settings.mode == "local-win")
-            if self.settings.mode == "local-mac":
-                command = local_mac_codex_command(command)
-            elif self.settings.mode == "local-win":
+            command = managed_codex_command(command, model, reasoning_effort, fast_mode, windows=self.settings.mode == "local-win", model_capabilities=data.get("model_capabilities"))
+            if self.settings.mode == "local-win":
                 command = windows_command_line(command)
         network = data.get("network") or {}
         if not isinstance(network, dict):
@@ -247,6 +193,12 @@ class TaskManager:
         if not isinstance(node, dict):
             node = {}
         metadata = {
+            "controller_owner": str(data.get("controller_owner") or "legacy"),
+            "orchestration_run_id": str(data.get("orchestration_run_id") or ""),
+            "orchestration_project_id": str(data.get("orchestration_project_id") or ""),
+            "orchestration_task_id": str(data.get("orchestration_task_id") or ""),
+            "orchestration_generation": int(data.get("orchestration_generation") or 0),
+            "model_capabilities": data.get("model_capabilities") if isinstance(data.get("model_capabilities"), dict) else {},
             "automation_id": str(data.get("automation_id") or ""),
             "automation_run_id": str(data.get("automation_run_id") or ""),
             "workbench": bool(data.get("workbench", False)),
@@ -282,6 +234,21 @@ class TaskManager:
             "local_source_path": str(data.get("local_source_path") or ""),
             "runtime": {"traffic_rx_bytes": 0, "traffic_tx_bytes": 0, "restart_count": 0, "last_cli_output": ""},
         }
+        if metadata["controller_owner"] == "project_orchestrator":
+            metadata.update(auto_restart=False, auto_continue_goal=False)
+        # Persist the actual policy and context atomically with the launch record.
+        supplied_argv = data.get("managed_argv")
+        argv = [str(item) for item in supplied_argv] if isinstance(supplied_argv, list) and supplied_argv else command_argv(command, windows=self.settings.mode == "local-win")
+        if isinstance(supplied_argv, list) and supplied_argv or managed and is_codex_argv(argv):
+            metadata["managed_argv"] = argv
+        supplied_context = data.get("execution_context") if isinstance(data.get("execution_context"), dict) else {}
+        context_env = {**os.environ, **self.settings.extra_env, **{str(k): str(v) for k, v in (network.get("env") or {}).items()}}
+        metadata["execution_context"] = execution_context_snapshot(
+            argv, cwd=str(metadata["workspace"].get("project_dir") or ""), env=context_env,
+            host_id=str(supplied_context.get("host_id") or self.settings.mode),
+            os_user=str(supplied_context.get("os_user") or ""),
+            cli_version=str(supplied_context.get("cli_version") or "unknown"),
+            profile=str(supplied_context.get("profile") or ""))
         if isinstance(data.get("user"), dict):
             metadata["user"] = data["user"]
         if isinstance(data.get("git_account"), dict):
@@ -318,6 +285,9 @@ class TaskManager:
 
     def _start_admitted_task(self, task_id: str) -> Task:
         task = self.store.get_task(task_id)
+        guard = getattr(self, '_workspace_admission', None)
+        if guard:
+            guard(task)
         if task.status == TaskStatus.RUNNING.value:
             return task
         if task.status == TaskStatus.WAITING_RECOVERY.value:
@@ -422,13 +392,17 @@ class TaskManager:
         if self.settings.mode == "local-win":
             for item in self.store.list_tasks(status=TaskStatus.RUNNING.value):
                 task = self.store.get_task(item["id"])
+                if orchestrator_owned(task):
+                    continue
                 if task.metadata.get("terminal_mode"):
                     self.store.transition_task(task.id, "failed", message="control plane restarted; terminal capture disconnected")
-                elif task.metadata.get("auto_restart", True):
+                elif legacy_auto_restart(task):
                     self._mark_waiting_recovery(task.id, "local-win control plane restarted; reopening CLI", error_code="control_plane_restarted")
             return
         if self.settings.mode == "local-mac":
             for item in self.store.list_tasks(status=TaskStatus.RUNNING.value):
+                if orchestrator_owned(self.store.get_task(item["id"])):
+                    continue
                 self._new_stop(item["id"])
                 self._thread(self._watch_local_mac, item["id"])
             return
@@ -436,7 +410,7 @@ class TaskManager:
             return
         for item in self.store.list_tasks(status=TaskStatus.RUNNING.value):
             task = self.store.get_task(item["id"])
-            if task.pod_name:
+            if task.pod_name and not orchestrator_owned(task):
                 self._thread(self._watch_kubectl, task.id)
 
     def _new_stop(self, task_id: str) -> threading.Event:
@@ -460,7 +434,7 @@ class TaskManager:
             namespace=self.settings.namespace,
             pod_name=pod_name,
             node_name=node_name,
-            metadata=runtime_patch(started_at=started_at, last_heartbeat=started_at, last_progress_at=started_at, waiting_recovery=False, recovery_restarting=False),
+            metadata=runtime_patch(started_at=started_at, last_heartbeat=started_at, last_progress_at=started_at, waiting_recovery=False, recovery_restarting=False, unresolved_execution_error=False),
         )
         return self.store.transition_task(task.id, TaskStatus.RUNNING.value, message="runner started")
 
@@ -479,7 +453,7 @@ class TaskManager:
         recovered: list[str] = []
         for item in self.store.list_tasks(status=TaskStatus.RUNNING.value, limit=500):
             task = self.store.get_task(item["id"])
-            if not bool(task.metadata.get("auto_restart", True)):
+            if not bool(legacy_auto_restart(task)):
                 continue
             runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
             anomaly = self._session_policy.stalled(runtime, now=current)
@@ -552,7 +526,7 @@ class TaskManager:
     ) -> Task:
         with self._admission_lock:
             task = self.store.get_task(task_id)
-            if task.status in {"canceled","failed","succeeded"}:
+            if orchestrator_owned(task) or task.status in {"canceled","failed","succeeded"}:
                 return task
             runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
             restart_count = int(runtime.get("error_retry_count", runtime.get("restart_count", 0)) or 0)
@@ -600,7 +574,7 @@ class TaskManager:
     def _mark_goal_continuation(self, task_id: str, message: str, *, exit_code: int | None = None) -> Task:
         with self._admission_lock:
             task = self.store.get_task(task_id)
-            if task.status in {"canceled","failed","succeeded"}:
+            if orchestrator_owned(task) or task.status in {"canceled","failed","succeeded"}:
                 return task
             runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
             continuation_count = int(runtime.get("continuation_count") or 0) + 1
@@ -626,7 +600,7 @@ class TaskManager:
     def _mark_goal_resume_required(self, task_id: str, message: str) -> Task:
         with self._admission_lock:
             task = self.store.get_task(task_id)
-            if task.status in {"canceled","failed","succeeded"}:
+            if orchestrator_owned(task) or task.status in {"canceled","failed","succeeded"}:
                 return task
             self.store.add_log_event(
                 task_id,
@@ -684,7 +658,7 @@ class TaskManager:
                 break
             task = self.store.get_task(item["id"])
             runtime = task.metadata.get("runtime") if isinstance(task.metadata.get("runtime"), dict) else {}
-            if not bool(task.metadata.get("auto_restart", True)):
+            if not bool(legacy_auto_restart(task)):
                 continue
             task_limit = int(task.metadata.get("max_restart_attempts", limit))
             if not runtime.get("goal_continuation_pending") and task_limit > 0 and int(runtime.get("error_retry_count", runtime.get("restart_count", 0)) or 0) >= task_limit:
@@ -727,7 +701,7 @@ class TaskManager:
             if forced_status:
                 message = f"codex returned http {forced_status}"
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=1))
-                if task.metadata.get("auto_restart", True):
+                if legacy_auto_restart(task):
                     self._mark_waiting_recovery(task_id, message, http_status=forced_status, retry_after_seconds=detect_retry_after(message), error_code=str(forced_status))
                 else:
                     self.store.add_log_event(task_id, message, level="error", event_type="error", http_status=forced_status, session_id=task.session_id)
@@ -787,6 +761,9 @@ class TaskManager:
 
     @staticmethod
     def recovery_prompt(task: Task) -> str:
+        if not resumable_session(task) and is_codex_argv(command_argv(str(task.metadata.get("command") or ""), windows=False)):
+            reason = str((task.metadata.get('runtime') or {}).get('retry_reason') or '')
+            return TaskManager.execution_prompt(task) + (f"\n\n上一轮执行未能续接；请核对工作区现场后继续。原因：{reason}" if reason else '')
         goal = str(task.metadata.get('goal') or '').strip()
         if goal:
             return f"/goal edit {goal}\n\n/goal resume"
@@ -808,9 +785,12 @@ class TaskManager:
         if restarting:
             command = recovery_command(command, resumable_session(task) or None)
             stdin_text = self.recovery_prompt(task)
+        argv = command_argv(command) if restarting else (task.metadata.get("managed_argv") or command_argv(command))
+        managed = bool(task.metadata.get("managed_argv")) or bool(task.metadata.get("managed", True)) and is_codex_argv(argv)
+        self._save_execution_context(task, argv, cwd=cwd or "", env=env)
         process = subprocess.Popen(
-            command,
-            shell=True,
+            argv if managed else command,
+            shell=not managed,
             text=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -823,7 +803,7 @@ class TaskManager:
         self._processes[task.id] = process
         self._new_stop(task.id)
         started = self._transition_running(task, session_id, f"local-{task.id[:8]}", "localhost")
-        self.store.add_log_event(task.id, f"local cli started pid={process.pid}: {command}", event_type="started", session_id=session_id)
+        self.store.add_log_event(task.id, f"local cli started pid={process.pid}: {join_command(safe_argv(argv))}", event_type="started", session_id=session_id)
         threading.Thread(target=self._write_process_stdin, args=(process, stdin_text), daemon=True).start()
         self._thread(self._watch_local, task.id)
         return started
@@ -877,6 +857,7 @@ class TaskManager:
             resumed_command = recovery_command(command, resumable_session(task) or None, windows=True)
             command = windows_command_line(resumed_command) if resumed_command != command else command
             stdin_text = self.recovery_prompt(task)
+        self._save_execution_context(task, command_argv(command, windows=True), cwd=cwd or "", env=env)
         process = subprocess.Popen(
             windows_process_argv(command),
             shell=False,
@@ -895,7 +876,7 @@ class TaskManager:
         self._new_stop(task.id)
         started = self._transition_running(task, session_id, f"win-{task.id[:8]}", os.environ.get("COMPUTERNAME", "windows-local"))
         self.store.patch_task(task.id, metadata={"runtime": {"backend": "local-win", "worker_pid": process.pid, "resume_mode": restarting}})
-        self.store.add_log_event(task.id, f"local-win cli started pid={process.pid}: {command}", event_type="started", session_id=session_id)
+        self.store.add_log_event(task.id, f"local-win cli started pid={process.pid}: {join_command(safe_argv(command_argv(command, windows=True)), windows=True)}", event_type="started", session_id=session_id)
         threading.Thread(target=self._write_process_stdin, args=(process, stdin_text), daemon=True).start()
         self._thread(self._watch_local_win, task.id)
         return started
@@ -943,18 +924,18 @@ class TaskManager:
                 stream_ended = True
                 continue
             task = self.store.get_task(task_id)
-            self.store.add_log_event(task_id, text, session_id=task.session_id)
-            anomaly = detect_text_anomaly(text)
+            self._add_cli_output(task, text)
+            anomaly = self._cli_anomaly(task, text)
             stale_goal = stale_goal or detect_stale_goal(text)
             completion_detected = completion_detected or detect_completion_signal(text)
             goal_resume_required = detect_goal_resume_required(text) and not completion_detected
-            detected_session = detect_session_id(text)
+            detected_session = self._cli_session_id(task, text)
             patch = runtime_patch(last_heartbeat=time.time(), last_progress_at=time.time(), last_cli_output=text, last_cli_output_at=time.time())
             kwargs = {"metadata": patch}
             if detected_session:
                 kwargs["session_id"] = detected_session
             self.store.patch_task(task_id, **kwargs)
-            if goal_resume_required and task.metadata.get("auto_restart", True):
+            if goal_resume_required and legacy_auto_restart(task):
                 stop.set()
                 self._mark_goal_resume_required(task_id, text)
                 self._terminate_native_process(process)
@@ -969,7 +950,7 @@ class TaskManager:
                 recoverable_reason = anomaly.code
                 last_error = text
                 self.store.add_log_event(task_id, text, level="error", event_type="error", http_status=anomaly.http_status, error_code=anomaly.code, retry_after_seconds=anomaly.retry_after_seconds, session_id=task.session_id)
-                if task.metadata.get("auto_restart", True):
+                if legacy_auto_restart(task):
                     stop.set()
                     self._mark_waiting_recovery(task_id, anomaly.reason, http_status=anomaly.http_status, retry_after_seconds=anomaly.retry_after_seconds, error_code=anomaly.code)
                     self._terminate_native_process(process)
@@ -980,11 +961,11 @@ class TaskManager:
             task = self.store.get_task(task_id)
             if task.status in {TaskStatus.WAITING_RECOVERY.value, TaskStatus.CANCELED.value}:
                 return
-            if task.metadata.get("auto_restart", True) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
+            if legacy_auto_restart(task) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
                 self._mark_stale_goal(task_id, last_error or "stale goal; creating fresh task")
                 return
-            if exit_code != 0 and task.metadata.get("auto_restart", True):
+            if exit_code != 0 and legacy_auto_restart(task):
                 reason = recoverable_reason or f"native_exit_{exit_code}"
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
                 self._mark_waiting_recovery(task_id, last_error or f"local-win cli exited with code {exit_code}", http_status=http_status, error_code=reason)
@@ -992,9 +973,61 @@ class TaskManager:
             if exit_code == 0 and is_continuous_goal_task(task) and not completion_detected:
                 self._mark_goal_continuation(task_id, "local-win goal turn completed; scheduling resume", exit_code=0)
                 return
-            final = TaskStatus.SUCCEEDED.value if exit_code == 0 else TaskStatus.FAILED.value
+            final = self._execution_final(task, exit_code)
             self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=recoverable_reason, last_error_message=last_error or None)
             self.store.transition_task(task_id, final, message=f"local-win cli exited with code {exit_code}")
+
+    def _save_execution_context(self, task: Task, argv: list[str], *, cwd: str = "", env: dict | None = None) -> dict:
+        prior = task.metadata.get("execution_context") or {}
+        context = execution_context_snapshot(argv, cwd=cwd, env=env, host_id=str(prior.get("host_id") or self.settings.mode),
+                                             os_user=str(prior.get("os_user") or ""), cli_version=str(prior.get("cli_version") or "unknown"))
+        self.store.patch_task(task.id, metadata={"execution_context": context})
+        return context
+
+    def _add_cli_output(self, task: Task, text: str) -> None:
+        normalized = normalize_event(text, run_id=str(task.metadata.get("orchestration_run_id") or task.id), session_id=task.session_id or "")
+        self.store.add_log_event(task.id, text, session_id=task.session_id,
+                                 metadata={"execution_event": normalized} if normalized else {})
+        if normalized and normalized.get("type") == "execution_error" and normalized.get("terminal"):
+            self.store.patch_task(task.id, metadata=runtime_patch(execution_error=normalized, unresolved_execution_error=True))
+        if normalized and normalized.get("type") == "session_started" and normalized.get("session_id"):
+            self.store.patch_task(task.id, session_id=normalized["session_id"], metadata=runtime_patch(cli_session_id=normalized["session_id"]))
+
+    @staticmethod
+    def _execution_final(task: Task, exit_code: int) -> str:
+        unresolved = (task.metadata.get("runtime") or {}).get("unresolved_execution_error")
+        return TaskStatus.SUCCEEDED.value if exit_code == 0 and not unresolved else TaskStatus.FAILED.value
+
+    @staticmethod
+    def _cli_anomaly(task: Task, text: str) -> SessionAnomaly | None:
+        if not orchestrator_owned(task):
+            return detect_text_anomaly(text)
+        event = normalize_event(text)
+        if event and event.get("type") == "execution_error" and event.get("terminal"):
+            return SessionAnomaly(str(event.get("error_code") or "execution_error"), str(event.get("message") or "execution failed"),
+                                  event.get("http_status"), event.get("retry_after_seconds"))
+        return None
+
+    @classmethod
+    def _cli_http_status(cls, task: Task, text: str) -> int | None:
+        if not orchestrator_owned(task):
+            return detect_http_status(text)
+        error = cls._cli_anomaly(task, text)
+        return error.http_status if error else None
+
+    @classmethod
+    def _cli_recoverable(cls, task: Task, text: str):
+        if not orchestrator_owned(task):
+            return detect_recoverable_error(text)
+        error = cls._cli_anomaly(task, text)
+        return (error.http_status, error.code) if error else None
+
+    @staticmethod
+    def _cli_session_id(task: Task, text: str) -> str | None:
+        if not orchestrator_owned(task):
+            return detect_session_id(text)
+        event = normalize_event(text)
+        return event.get("session_id") if event and event.get("type") == "session_started" else None
 
     def _local_task_env(self, task: Task) -> dict[str, str]:
         env = dict(self.settings.extra_env)
@@ -1050,6 +1083,11 @@ class TaskManager:
             "title": task.title,
             "prompt": task.prompt,
             "command": recovery_command(command, resumable_session(task) or None) if restarting else command,
+            "managed": bool(task.metadata.get("managed", True)),
+            "argv": task.metadata.get("managed_argv") if not restarting else None,
+            "model_capabilities": task.metadata.get("model_capabilities") or {},
+            "reasoning_effort": task.metadata.get("reasoning_effort"),
+            "fast_mode": bool(task.metadata.get("fast_mode")),
             "terminal_mode": bool(task.metadata.get("terminal_mode")),
             "stdin": self.recovery_prompt(task) if restarting else self.execution_prompt(task),
             "workspace": project_dir,
@@ -1104,17 +1142,19 @@ class TaskManager:
                     return
                 self._mark_waiting_recovery(task_id, str(exc), error_code="mac_worker_unavailable")
                 return
+            if snapshot.get("execution_context"):
+                self.store.patch_task(task_id, metadata={"execution_context": snapshot["execution_context"]})
             for item in snapshot.get("logs") or []:
                 text = str(item.get("message") or "")
                 cursor = max(cursor, int(item.get("seq") or 0))
                 task = self.store.get_task(task_id)
-                self.store.add_log_event(task_id, text, session_id=task.session_id)
-                status = detect_http_status(text)
-                recoverable = detect_recoverable_error(text)
+                self._add_cli_output(task, text)
+                status = self._cli_http_status(task, text)
+                recoverable = self._cli_recoverable(task, text)
                 stale_goal = stale_goal or detect_stale_goal(text)
                 completion_detected = completion_detected or detect_completion_signal(text)
                 goal_resume_required = goal_resume_required or (detect_goal_resume_required(text) and not completion_detected)
-                detected_session = detect_session_id(text)
+                detected_session = self._cli_session_id(task, text)
                 patch = runtime_patch(last_heartbeat=time.time(), last_progress_at=time.time(), last_cli_output=text, last_cli_output_at=time.time(), worker_pid=snapshot.get("pid"))
                 kwargs = {"metadata": patch}
                 if detected_session:
@@ -1129,7 +1169,7 @@ class TaskManager:
                     recoverable_reason = recoverable[1]
                     last_error = text
             task = self.store.get_task(task_id)
-            if goal_resume_required and task.metadata.get("auto_restart", True):
+            if goal_resume_required and legacy_auto_restart(task):
                 self._stops[task_id].set()
                 self._mark_goal_resume_required(task_id, last_error or "goal paused or blocked")
                 try:
@@ -1137,7 +1177,7 @@ class TaskManager:
                 except MacWorkerError:
                     pass
                 return
-            if stale_goal and not completion_detected and task.metadata.get("auto_restart", True) and is_continuous_goal_task(task):
+            if stale_goal and not completion_detected and legacy_auto_restart(task) and is_continuous_goal_task(task):
                 self._stops[task_id].set()
                 self._mark_stale_goal(task_id, last_error or "stale goal; creating fresh task")
                 try:
@@ -1145,7 +1185,7 @@ class TaskManager:
                 except MacWorkerError:
                     pass
                 return
-            if recoverable_reason and task.metadata.get("auto_restart", True):
+            if recoverable_reason and legacy_auto_restart(task):
                 self._stops[task_id].set()
                 self._mark_waiting_recovery(task_id, last_error or f"local-mac recoverable error: {recoverable_reason}", http_status=http_status, retry_after_seconds=detect_retry_after(last_error), error_code=str(http_status or recoverable_reason))
                 try:
@@ -1164,19 +1204,19 @@ class TaskManager:
             if task.status in {TaskStatus.WAITING_RECOVERY.value, TaskStatus.CANCELED.value, TaskStatus.SUCCEEDED.value, TaskStatus.FAILED.value}:
                 return
             numeric_exit = int(exit_code) if isinstance(exit_code, int) else 1
-            if task.metadata.get("auto_restart", True) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
+            if legacy_auto_restart(task) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=numeric_exit))
                 self._mark_stale_goal(task_id, last_error or "stale goal; creating fresh task")
                 return
-            if task.metadata.get("auto_restart", True) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable_reason):
+            if legacy_auto_restart(task) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable_reason):
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=numeric_exit))
                 self._mark_waiting_recovery(task_id, last_error or f"local-mac recoverable error: {recoverable_reason}", http_status=http_status, retry_after_seconds=detect_retry_after(last_error), error_code=str(http_status or recoverable_reason))
                 return
             if numeric_exit == 0 and is_continuous_goal_task(task) and not completion_detected:
                 self._mark_goal_continuation(task_id, "local-mac goal turn completed; scheduling /goal resume", exit_code=0)
                 return
-            final = TaskStatus.SUCCEEDED.value if numeric_exit == 0 else TaskStatus.FAILED.value
-            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=numeric_exit, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=str(http_status) if http_status else None, last_error_message=last_error or None)
+            final = self._execution_final(task, numeric_exit)
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=numeric_exit, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=recoverable_reason or (str(http_status) if http_status else None), last_error_message=last_error or None)
             self.store.transition_task(task_id, final, message=f"local-mac worker exited with code {numeric_exit}")
 
     def _watch_local(self, task_id: str) -> None:
@@ -1193,13 +1233,13 @@ class TaskManager:
                 task = self.store.get_task(task_id)
                 if task.status in {"canceled", "failed", "succeeded"}:
                     return
-                self.store.add_log_event(task_id, text, session_id=task.session_id)
-                status = detect_http_status(text)
-                recoverable = detect_recoverable_error(text)
+                self._add_cli_output(task, text)
+                status = self._cli_http_status(task, text)
+                recoverable = self._cli_recoverable(task, text)
                 stale_goal = stale_goal or detect_stale_goal(text)
                 completion_detected = completion_detected or detect_completion_signal(text)
                 goal_resume_required = detect_goal_resume_required(text) and not completion_detected
-                session_id = detect_session_id(text)
+                session_id = self._cli_session_id(task, text)
                 patch = runtime_patch(last_heartbeat=time.time(), last_progress_at=time.time())
                 if status:
                     http_status = status
@@ -1215,15 +1255,15 @@ class TaskManager:
                 if session_id:
                     kwargs["session_id"] = session_id
                 self.store.patch_task(task_id, **kwargs)
-                if goal_resume_required and task.metadata.get("auto_restart", True):
+                if goal_resume_required and legacy_auto_restart(task):
                     self._mark_goal_resume_required(task_id, text)
                     self._terminate_native_process(process)
                     return
-                if stale_goal and not completion_detected and task.metadata.get("auto_restart", True) and is_continuous_goal_task(task):
+                if stale_goal and not completion_detected and legacy_auto_restart(task) and is_continuous_goal_task(task):
                     self._mark_stale_goal(task_id, last_error or text)
                     self._terminate_native_process(process)
                     return
-                if recoverable and task.metadata.get("auto_restart", True):
+                if recoverable and legacy_auto_restart(task):
                     self._mark_waiting_recovery(task_id, last_error or f"local cli recoverable error: {recoverable_reason}", http_status=http_status, retry_after_seconds=detect_retry_after(last_error), error_code=str(http_status or recoverable_reason))
                     self._terminate_native_process(process)
                     return
@@ -1232,19 +1272,19 @@ class TaskManager:
             task = self.store.get_task(task_id)
             if task.status in {TaskStatus.WAITING_RECOVERY.value, TaskStatus.CANCELED.value}:
                 return
-            if task.metadata.get("auto_restart", True) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
+            if legacy_auto_restart(task) and is_continuous_goal_task(task) and stale_goal and not completion_detected:
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
                 self._mark_stale_goal(task_id, last_error or "stale goal; creating fresh task")
                 return
-            if task.metadata.get("auto_restart", True) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable_reason):
+            if legacy_auto_restart(task) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable_reason):
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
                 self._mark_waiting_recovery(task_id, last_error or f"local cli recoverable error: {recoverable_reason}", http_status=http_status, retry_after_seconds=detect_retry_after(last_error), error_code=str(http_status or recoverable_reason))
                 return
             if exit_code == 0 and is_continuous_goal_task(task) and not completion_detected:
                 self._mark_goal_continuation(task_id, "local goal turn completed; scheduling /goal resume", exit_code=exit_code)
                 return
-            final = TaskStatus.SUCCEEDED.value if exit_code == 0 and http_status not in RECOVERABLE_HTTP_STATUSES else TaskStatus.FAILED.value
-            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=str(http_status) if http_status else None, last_error_message=last_error or None)
+            final = self._execution_final(task, exit_code) if http_status not in RECOVERABLE_HTTP_STATUSES else TaskStatus.FAILED.value
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=recoverable_reason or (str(http_status) if http_status else None), last_error_message=last_error or None)
             self.store.transition_task(task_id, final, message=f"local cli exited with code {exit_code}")
 
 
@@ -1263,7 +1303,7 @@ class TaskManager:
             message = str(exc)
             self.store.add_log_event(task.id, message, level="error", event_type="error", session_id=session_id)
             recoverable = detect_recoverable_error(message)
-            if task.metadata.get("auto_restart", True) and recoverable:
+            if legacy_auto_restart(task) and recoverable:
                 return self._mark_waiting_recovery(task.id, f"docker start error: {message}", error_code=str(recoverable[0] or recoverable[1]))
             self.store.patch_task(task.id, metadata=runtime_patch(finished_at=time.time()), last_error_code="docker_start_failed", last_error_message=message)
             return self.store.transition_task(task.id, TaskStatus.FAILED.value, message=message)
@@ -1314,18 +1354,18 @@ class TaskManager:
                 goal_resume_line = ""
                 for line in new_lines:
                     text = line.rstrip()
-                    self.store.add_log_event(task_id, text, session_id=task.session_id)
+                    self._add_cli_output(task, text)
                     detected = detect_http_status(text)
                     if detected:
                         http_status = detected
-                    anomaly = detect_text_anomaly(text)
+                    anomaly = self._cli_anomaly(task, text)
                     if detect_goal_resume_required(text) and not detect_completion_signal(text):
                         goal_resume_line = text
                     if anomaly:
                         anomaly_found = anomaly
                         self.store.add_log_event(task_id, text, level="error", event_type="error", http_status=anomaly.http_status, error_code=anomaly.code, retry_after_seconds=anomaly.retry_after_seconds, session_id=task.session_id)
                 self.store.patch_task(task_id, metadata=runtime_patch(last_progress_at=time.time(), last_cli_output=new_lines[-1], last_cli_output_at=time.time()))
-                if goal_resume_line and task.metadata.get("auto_restart", True):
+                if goal_resume_line and legacy_auto_restart(task):
                     stop.set()
                     self._mark_goal_resume_required(task_id, goal_resume_line)
                     self._docker_exec.stop(task_id)
@@ -1367,7 +1407,7 @@ class TaskManager:
         stale_goal = detect_stale_goal(final_logs)
         completion_detected = detect_completion_signal(final_logs)
         goal_resume_required = detect_goal_resume_required(final_logs) and not completion_detected
-        if task.metadata.get("auto_restart", True):
+        if legacy_auto_restart(task):
             if goal_resume_required:
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code))
                 self._mark_goal_resume_required(task_id, "docker goal paused or blocked")
@@ -1384,7 +1424,7 @@ class TaskManager:
         if exit_code == 0 and is_continuous_goal_task(task) and not completion_detected:
             self._mark_goal_continuation(task_id, "docker goal turn completed; scheduling resume", exit_code=exit_code)
             return
-        final = TaskStatus.SUCCEEDED.value if exit_code == 0 and http_status not in RECOVERABLE_HTTP_STATUSES else TaskStatus.FAILED.value
+        final = self._execution_final(task, exit_code) if http_status not in RECOVERABLE_HTTP_STATUSES else TaskStatus.FAILED.value
         self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=str(http_status) if http_status else None)
         self.store.transition_task(task_id, final, message=f"docker exited code {exit_code}")
 
@@ -1450,7 +1490,7 @@ class TaskManager:
             message = str(exc)
             self.store.add_log_event(task.id, message, level="error", event_type="error", session_id=session_id)
             recoverable = detect_recoverable_error(message)
-            if task.metadata.get("auto_restart", True) and recoverable:
+            if legacy_auto_restart(task) and recoverable:
                 current = self.store.get_task(task.id)
                 if current.status in {TaskStatus.PENDING.value, TaskStatus.QUEUED.value}:
                     self.store.transition_task(task.id, TaskStatus.RUNNING.value, message="kubernetes start attempted")
@@ -1480,7 +1520,7 @@ class TaskManager:
                 pod = self._kubectl.inspect_task(task.pod_name or "")
             except Exception as exc:
                 message = f"kubectl inspect failed: {exc}"
-                if task.metadata.get("auto_restart", True):
+                if legacy_auto_restart(task):
                     self._mark_waiting_recovery(task_id, message, error_code="kubectl_inspect_failed")
                 else:
                     self.store.add_log_event(task_id, message, level="error", event_type="error")
@@ -1489,7 +1529,7 @@ class TaskManager:
                 return
             if pod.get("missing"):
                 message = str(pod.get("error") or "pod missing")
-                if task.metadata.get("auto_restart", True):
+                if legacy_auto_restart(task):
                     self._mark_waiting_recovery(task_id, message, error_code="pod_missing")
                 else:
                     self.store.add_log_event(task_id, message, level="error", event_type="error")
@@ -1518,7 +1558,7 @@ class TaskManager:
                 logs = self._kubectl.logs(task.pod_name or "")
             except Exception as exc:
                 message = f"kubectl logs failed: {exc}"
-                if task.metadata.get("auto_restart", True):
+                if legacy_auto_restart(task):
                     self._mark_waiting_recovery(task_id, message, error_code="kubectl_logs_failed")
                 else:
                     self.store.add_log_event(task_id, message, level="error", event_type="error")
@@ -1567,14 +1607,14 @@ class TaskManager:
                 self.store.patch_task(task_id, metadata=runtime_patch(exit_code=0, finished_at=time.time(), completion_detected=True, waiting_recovery=False))
                 self.store.transition_task(task_id, TaskStatus.SUCCEEDED.value, message="goal explicitly completed")
                 return
-            if task.metadata.get("auto_restart", True) and goal_resume_required:
+            if legacy_auto_restart(task) and goal_resume_required:
                 try:
                     self._kubectl.delete_task(task.pod_name or "")
                 except Exception as exc:
                     self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
                 self._mark_goal_resume_required(task_id, latest_cli_output or "goal paused or blocked")
                 return
-            if task.metadata.get("auto_restart", True) and is_continuous_goal_task(task) and detect_stale_goal(logs) and not completion_detected:
+            if legacy_auto_restart(task) and is_continuous_goal_task(task) and detect_stale_goal(logs) and not completion_detected:
                 try:
                     self._kubectl.delete_task(task.pod_name or "")
                     self.store.add_log_event(task_id, "stale goal pod deleted", event_type="k8s")
@@ -1582,7 +1622,7 @@ class TaskManager:
                     self.store.add_log_event(task_id, str(exc), level="warning", event_type="k8s")
                 self._mark_stale_goal(task_id, latest_cli_output or "stale goal; creating fresh task")
                 return
-            if phase == "Running" and task.metadata.get("auto_restart", True) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable):
+            if phase == "Running" and legacy_auto_restart(task) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable):
                 try:
                     self._kubectl.delete_task(task.pod_name or "")
                 except Exception as exc:
@@ -1598,7 +1638,7 @@ class TaskManager:
                     terminated = (container_statuses[0].get("state") or {}).get("terminated") or {}
                     exit_code = terminated.get("exitCode")
                 recoverable_exit = exit_code in RECOVERABLE_EXIT_CODES
-                if task.metadata.get("auto_restart", True) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable or recoverable_exit):
+                if legacy_auto_restart(task) and (http_status in RECOVERABLE_HTTP_STATUSES or recoverable or recoverable_exit):
                     try:
                         self._kubectl.delete_task(task.pod_name or "")
                     except Exception as exc:

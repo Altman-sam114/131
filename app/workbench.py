@@ -11,8 +11,12 @@ def conversation_key(task):
 
 
 def resumable_session(task):
-    value = task.session_id or ''
-    return value if re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value) else ''
+    from .codex_adapter.launch import valid_session_id
+    runtime = task.metadata.get('runtime') or {}
+    value = valid_session_id(runtime.get('cli_session_id') or task.session_id)
+    # Runner-local placeholders are not CLI session identities. Existing real
+    # session IDs remain opaque, including values from non-UUID CLI versions.
+    return '' if re.fullmatch(r'(?:local|sim|mac|win|docker)-[0-9a-f]{12}', value) else value
 
 
 def control_policy(data, current=None):

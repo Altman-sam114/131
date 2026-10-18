@@ -30,7 +30,8 @@ class WindowsCompatibilityTests(unittest.TestCase):
         command = subprocess.list2cmdline(['C:\\Program Files\\codex.exe', 'exec'])
         argv = split_windows_command(managed_codex_command(command, '5.5', 'high', False, windows=True))
         self.assertEqual(argv[0], 'C:\\Program Files\\codex.exe')
-        self.assertIn('model_reasoning_effort="high"', argv)
+        self.assertIn('--yolo', argv)
+        self.assertNotIn('model_reasoning_effort="high"', argv)
 
     def test_npm_shim_resolution(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -71,9 +72,11 @@ class WindowsCompatibilityTests(unittest.TestCase):
     def test_recovery_preserves_absolute_executable(self):
         from app.kubernetes import recovery_command
         source = subprocess.list2cmdline(['C:\\Program Files\\codex.exe', 'exec', '--config', 'model_reasoning_effort="high"'])
-        result = split_windows_command(recovery_command(source, windows=True))
+        result = split_windows_command(recovery_command(source, 'windows/session:fixture', windows=True))
         self.assertEqual(result[:3], ['C:\\Program Files\\codex.exe', 'exec', 'resume'])
-        self.assertIn('model_reasoning_effort="high"', result)
+        self.assertIn('--yolo', result)
+        self.assertEqual(result[-2:], ['windows/session:fixture', '-'])
+        self.assertNotIn('model_reasoning_effort="high"', result)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows host acceptance only')
     def test_real_windows_conpty(self):

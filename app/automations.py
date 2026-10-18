@@ -149,10 +149,12 @@ class AutomationStore:
         with self.connect() as db:
             return [self.unpack(r) for r in db.execute('SELECT * FROM automations WHERE owner=? AND archived=0 ORDER BY created_at DESC', (owner,))]
 
-    def save(self, owner, data, ident=None):
+    def save(self, owner, data, ident=None, *, expected_updated_at=None):
         now = time.time()
         with self.lock, self.connect() as db:
             current = self.get(owner, ident) if ident else None
+            if current and expected_updated_at is not None and number(expected_updated_at, '计划版本') != current['updated_at']:
+                raise ValueError('此计划已在其他窗口修改，请关闭编辑器并刷新后重试')
             spec = normalize(data, current)
             timing = ('kind', 'start_at', 'end_at', 'interval_hours', 'weekdays', 'timezone')
             changed = not current or any(spec[k] != current[k] for k in timing)

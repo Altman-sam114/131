@@ -37,6 +37,8 @@ from .mac_worker import MacWorkerError
 from .models import TaskNotFound
 from .runner import TaskManager, local_mac_codex_command, windows_command_line
 from .state import TaskStore
+from .orchestration_api import initialize as initialize_workflow, handle as workflow_api, catalog_snapshot
+from .orchestration.models import WorkflowError
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_ROOT = ROOT / "web"
@@ -105,16 +107,6 @@ MODEL_NAME_MAP = {
     "gpt-6-sol": "gpt-6-sol",
     "gpt-6-luna": "gpt-6-luna",
 }
-BUILTIN_MODELS = [
-    {"id": "gpt-6-astra", "name": "GPT-6 Astra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
-    {"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
-    {"id": "gpt-6-sol", "name": "GPT-6 Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
-    {"id": "gpt-6-luna", "name": "GPT-6 Luna", "efforts": ["none", "low", "medium", "high", "xhigh", "max", "ultra"]},
-    {"id": "gpt-5.6-sol", "name": "GPT-5.6 Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
-    {"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
-    {"id": "gpt-5.6-luna", "name": "GPT-5.6 Luna", "efforts": ["none", "low", "medium", "high", "xhigh", "max", "ultra"]},
-    {"id": "gpt-5.5", "name": "GPT-5.5", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
-]
 RECOVERABLE_HTTP_STATUSES = {401, 408, 429, 500, 502, 503, 504}
 GROUP_BLOCKING_TASK_STATUSES = {"pending", "queued", "running", "waiting_recovery"}
 CONTROL_CODEX_HOME = Path(os.environ.get("CODEX_CONTROL_CODEX_HOME", "/root/.codex"))
@@ -163,6 +155,7 @@ class ControlPlane:
         self.automations = AutomationStore(self.settings.settings_file.parent / 'automations.db')
         self._automation_retry_at = {}
         self._automation_tick_at = 0.0
+        initialize_workflow(self)
         self.platform_db.seed_users(self.ui_settings.get("users") if isinstance(self.ui_settings.get("users"), list) else DEFAULT_UI_SETTINGS["users"])
         self.platform_db.seed_groups(DEFAULT_GROUPS)
         self.platform_db.seed_alert_rules(DEFAULT_ALERT_RULES)
@@ -218,7 +211,10 @@ class ControlPlane:
 
     def _schedule_tick(self, now=None):
         now = time.time() if now is None else now
+        self.workflow.tick(now)
         for item in self.store.project_tasks():
+            if item.get('metadata', {}).get('controller_owner') in {'project_orchestrator', 'legacy_history'}:
+                continue
             if item['status'] not in {'pending','queued','running','waiting_recovery'}:
                 continue
             metadata = item.get('metadata') or {}
@@ -425,6 +421,7 @@ class ControlPlane:
         # gather running and waiting tasks
         tasks = self.store.list_tasks(limit=500)
         running = [t for t in tasks if t.get("status") in {"queued", "running"}]
+        tasks = [t for t in tasks if t.get("metadata", {}).get("controller_owner") not in {"project_orchestrator", "legacy_history"}]
         scalable_statuses = {"pending"} if mode in {"local-mac", "local-win"} else {"pending", "waiting_recovery"}
         running_count = len(running)
         # record throughput sample
@@ -475,7 +472,7 @@ class ControlPlane:
             excess = sched.should_pause_some(running_count)
             if excess > 0:
                 # pause the newest running tasks (send to waiting_recovery)
-                for t in sorted(running, key=lambda x: x.get("updated_at", ""), reverse=True)[:excess]:
+                for t in sorted([r for r in running if r.get("metadata", {}).get("controller_owner") != "project_orchestrator"], key=lambda x: x.get("updated_at", ""), reverse=True)[:excess]:
                     try:
                         self.manager.stop_task(t["id"], reason="throughput_pause")
                     except Exception:
@@ -529,7 +526,7 @@ class ControlPlane:
             scheduler["last_probe_at"] = now
             self.auth_probe_status = codex_auth_status(self, run_probe=True, model=str(self.ui_settings.get("api_probe_model") or "gpt-5.6-luna"))
             scheduler["last_probe_ok"] = bool(self.auth_probe_status.get("ok"))
-        waiting = self.store.list_tasks(status="waiting_recovery", limit=500)
+        waiting = [t for t in self.store.list_tasks(status="waiting_recovery", limit=500) if t.get("metadata", {}).get("controller_owner") not in {"project_orchestrator", "legacy_history"}]
         latest_signal = self._latest_recoverable_signal()
         latest_error_at = float(latest_signal.get("at") or 0)
         force_probe = False
@@ -1917,6 +1914,8 @@ def make_handler(control: ControlPlane):
                 self._json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except ApiError as exc:
                 self._json({"error": exc.message}, exc.status)
+            except WorkflowError as exc:
+                self._json({"error": str(exc), "code": exc.code}, exc.status)
             except ValueError as exc:
                 self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
@@ -1932,6 +1931,8 @@ def make_handler(control: ControlPlane):
             parts = [part for part in path.split("/") if part]
             ctx = user_context(self.headers, control.ui_settings)
             history_access = bool(ctx['is_admin'] and ipaddress.ip_address(self.client_address[0]).is_loopback)
+            if path.startswith('/api/v2/'):
+                return workflow_api(control, ctx, method, path, query, self._read_json() if method != 'GET' else {}, self.headers.get('Idempotency-Key') or '')
             if path == '/api/automations' or path.startswith('/api/automations/'):
                 if not history_access:
                     raise ApiError(HTTPStatus.FORBIDDEN, '自动任务仅允许本机管理员管理')
@@ -1947,21 +1948,11 @@ def make_handler(control: ControlPlane):
                         folder = (task.get('metadata', {}).get('workspace') or {}).get('project_dir')
                         if folder:
                             projects.setdefault(folder, {'path': folder, 'name': project_label(folder)})
-                    models = [dict(model) for model in BUILTIN_MODELS]
-                    home = Path(control.ui_settings.get('external_codex_path') or Path.home() / '.codex') if control.ui_settings.get('use_external_codex_config') else Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
-                    cache = home / 'models_cache.json'
-                    try:
-                        if cache.stat().st_size <= 4 * 1024 * 1024:
-                            for model in json.loads(cache.read_text(encoding='utf-8')).get('models', []):
-                                if not isinstance(model, dict) or not model.get('slug') or model.get('visibility') == 'hide':
-                                    continue
-                                levels = [r['effort'] for r in model.get('supported_reasoning_levels', []) if isinstance(r, dict) and r.get('effort')]
-                                if not any(item['id'] == model['slug'] for item in models):
-                                    models.append({'id': model['slug'], 'name': model.get('display_name') or model['slug'], 'efforts': levels})
-                    except (OSError, ValueError, TypeError, AttributeError):
-                        pass
-                    return {'projects': list(projects.values()), 'models': models, 'default_model': control.ui_settings.get('default_model', 'gpt-5.6-luna'),
-                        'default_effort': control.ui_settings.get('default_reasoning_effort', 'high')}
+                    catalog = catalog_snapshot(control, ctx['name'])
+                    models = catalog.get('models') or []
+                    return {'projects': list(projects.values()), 'models': models, 'catalog': catalog,
+                        'default_model': control.ui_settings.get('default_model', ''),
+                        'default_effort': control.ui_settings.get('default_reasoning_effort', '')}
                 if path == '/api/automations/preview' and method == 'POST':
                     spec = normalize_automation(self._read_json())
                     at, upcoming = time.time(), []
@@ -2004,9 +1995,10 @@ def make_handler(control: ControlPlane):
                     if method == 'PATCH':
                         with control.automations.lock:
                             current = control.automations.get(ctx['name'], parts[2])
-                            spec = normalize_automation(self._read_json(), current)
+                            changes = self._read_json()
+                            spec = normalize_automation(changes, current)
                             spec['project_dir'] = control._automation_workspace(spec)['project_dir']
-                            result = control.automations.save(ctx['name'], spec, parts[2])
+                            result = control.automations.save(ctx['name'], spec, parts[2], expected_updated_at=changes.get('expected_updated_at'))
                             control._cancel_unstarted_automation(parts[2])
                             return {'automation': result}
                     if method == 'DELETE':
@@ -2416,9 +2408,18 @@ def make_handler(control: ControlPlane):
                 command_source = str(control.ui_settings.get("default_command") or control.settings.default_command)
                 command = command_source
                 if session_mode == "latest":
-                    command = recovery_command(command_source, windows=control.settings.mode == "local-win")
-                    if "--last" not in command:
-                        command = recovery_command("codex exec", windows=control.settings.mode == "local-win")
+                    from .codex_adapter.launch import valid_session_id
+                    identity = valid_session_id(body.get("session_id"))
+                    if not identity:
+                        candidates = [t for t in control.store.project_tasks() if can_access_task(t, ctx)
+                                      and Path(str((t.get("metadata", {}).get("workspace") or {}).get("project_dir") or ".")).resolve() == folder
+                                      and valid_session_id((t.get("metadata", {}).get("runtime") or {}).get("cli_session_id"))]
+                        if candidates:
+                            latest = max(candidates, key=lambda t: (t["updated_at"], t["id"]))
+                            identity = latest["metadata"]["runtime"]["cli_session_id"]
+                    if not identity:
+                        raise ApiError(HTTPStatus.CONFLICT, "此目录没有已保存的精确会话 ID，请提供 session_id 或选择新会话")
+                    command = recovery_command(command_source, identity, windows=control.settings.mode == "local-win")
                 task_owner_payload = user_payload(ctx)
                 require_group_capacity(control, task_owner_payload, ctx, action="import_local")
                 recover_delay = control.ui_settings.get("recover_delay_seconds")
@@ -2780,6 +2781,7 @@ def main() -> None:
         server.control._throughput_stop.set()
         server.server_close()
         server.control.store.flush()
+        server.control.workflow.close()
 
 
 if __name__ == "__main__":

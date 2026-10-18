@@ -66,3 +66,17 @@ CONSOLE_TEST_URL=http://127.0.0.1:18087 node tests/ui_smoke.cjs
 `python3 -m unittest tests.test_codex_history tests.test_workbench -v`
 
 新增测试使用临时 SQLite/JSONL 验证只读同步、主/子任务过滤、幂等与独立整理层、旧字段兼容、倒序分页、重复事件过滤、文件路径/游标约束、大行与残缺行；HTTP 覆盖管理员权限、索引更新版本、历史与执行队列隔离。存储测试覆盖符号链接、活动项目、Git 跟踪文件保护、目录变化和过期/已消费的清理计划。`trash` 在测试中替换为记录调用的桩，不删除真实项目文件。
+
+## 项目编排 v2（离线保护入口）
+
+```sh
+python3 tests/run_offline.py
+python3 tests/run_offline.py --smoke
+python3 tests/run_offline.py tests.test_orchestration tests.test_orchestration_api
+node tests/automation_time.cjs
+CONSOLE_PREVIEW_PORT=18089 python3 scripts/preview_orchestration.py
+# 在另一终端，Playwright/Chrome 可用时：
+CONSOLE_TEST_URL=http://127.0.0.1:18089 node tests/orchestration_ui.cjs
+```
+
+`run_offline.py` 在导入应用前限制外部网络和已安装的真实 Codex 可执行文件；模型发现也只用 fake CLI / fixture。预览有独立临时目录，禁止将 UI 测试指向生产服务。每次 UI 测试应从新启动的预览开始。当前功能、原始结果和后续验收步骤见 `reports/project-orchestration-v2-implementation.md`、`reports/project-orchestration-v2-test-checklist.md`。

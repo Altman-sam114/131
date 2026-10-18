@@ -1,0 +1,2 @@
+2026-10-17T18:31:53Z api probe recovered after 2 failed heartbeat(s)
+smoke ok

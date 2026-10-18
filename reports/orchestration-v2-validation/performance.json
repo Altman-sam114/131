@@ -1,0 +1,10 @@
+{
+  "environment": "local temporary SQLite fixture, no models",
+  "queue_items": 205,
+  "save_samples": 30,
+  "p50_ms": 9.34,
+  "p95_ms": 12.95,
+  "maximum_ms": 13.92,
+  "includes": "read current revision + update project + render response; excludes browser and network",
+  "production_performance_verified": false
+}

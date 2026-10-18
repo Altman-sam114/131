@@ -107,7 +107,8 @@ def build_run_script(task: Task, settings: Settings, resume_mode: bool = False) 
     )
     if resume_mode:
         resume_command = str(task.metadata.get("resume_command") or "/resume")
-        resume_cli = recovery_command(command)
+        from .workbench import resumable_session
+        resume_cli = recovery_command(command, resumable_session(task) or None)
         return f'{github_bootstrap}{prepare_codex_home}cd "$CODEX_WORKDIR" && printf \'%s\\n\' "{resume_command}" | {resume_cli}'
     return f'{github_bootstrap}{prepare_codex_home}cd "$CODEX_WORKDIR" && printf \'%s\\n\' "$CODEX_PROMPT" | {command}'
 
