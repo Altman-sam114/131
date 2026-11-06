@@ -1,56 +1,6 @@
-/* Shared release palette. Keep the workbench's established three-pane layout. */
-:root, [data-theme=light] {
-  --font:"Avenir Next","Avenir","PingFang SC","Microsoft YaHei",sans-serif;
-  --bg:#f6f7f4; --bg-deep:#edf0eb; --bg-elev:#eef1ed;
-  --panel:#ffffff; --panel-hover:#f2f5f0;
-  --ink:#25382f; --ink-dim:#526159; --muted:#68776e;
-  --border:#e0e6df; --border-bright:#c4cec3;
-  --accent:#26684c; --accent-soft:#e8f1e9; --accent-glow:#26684c0c;
-  --green:#217653; --green-soft:#e8f3eb; --amber:#966218; --amber-soft:#fbf2df;
-  --red:#b64549; --red-soft:#fbecee; --shadow:0 6px 24px #243b2d06;
-  --radius:14px;
-}
-[data-theme=dark] {
-  --bg:#17221e; --bg-deep:#131c18; --bg-elev:#223028;
-  --panel:#1d2a23; --panel-hover:#2a382f;
-  --ink:#e9eee7; --ink-dim:#bac7bd; --muted:#9aaa9e;
-  --border:#344237; --border-bright:#526254;
-  --accent:#a7d5b4; --accent-soft:#2e4435; --accent-glow:#a7d5b40c;
-  --green:#9cd9b3; --green-soft:#294235; --amber:#edc27c; --amber-soft:#3e3626;
-  --red:#f3a7a7; --red-soft:#452d30; --shadow:0 6px 24px #00000012;
-}
-body,body[data-page=tasks] { font-family:var(--font); letter-spacing:0; }
-body { background:radial-gradient(ellipse at 85% 0,var(--accent-glow),transparent 55%),var(--bg); }
-button.primary { background:var(--accent); color:var(--panel); border-color:var(--accent); box-shadow:none; }
-button.primary:hover:not(:disabled) { background:var(--accent); filter:brightness(1.08); }
-body .sidebar,body[data-page=tasks] .sidebar { background:var(--panel); color:var(--ink); border-right:1px solid var(--border); }
-body .sidebar .brand h1 { color:var(--ink); font-weight:700; }
-body .brand-mark,body[data-page=tasks] .brand-mark { background:var(--accent); color:var(--panel); box-shadow:none; border-radius:11px; }
-body .workspace-label { background:var(--bg); color:var(--ink); border:1px solid var(--border); }
-body .workspace-label small,body .sidebar .nav-label { color:var(--muted); }
-body .workspace-avatar { background:var(--accent-soft); color:var(--accent); }
-body .sidebar .tabs button { color:var(--ink-dim); font-weight:500; min-height:42px; }
-body .sidebar .tabs button span { background:transparent; color:var(--muted); }
-body .sidebar .tabs button:hover { background:var(--bg); color:var(--ink); }
-body .sidebar .tabs button.active,body[data-page=tasks] .sidebar .tabs button.active { color:var(--accent); background:var(--accent-soft); box-shadow:none; }
-body .sidebar .tabs button.active span { color:var(--accent); background:transparent; }
-body .nav-management summary { color:var(--muted); }
-body .topbar { background:var(--panel); }
-body:not([data-page=tasks]) .topbar { height:64px; margin-left:190px; }
-.eyebrow { color:var(--accent); }
-body[data-page=tasks] .bench-shell { --panel:inherit; --bg:inherit; --bg-elev:inherit; --accent:inherit; --border:inherit; --border-bright:inherit; }
-.bench-logo,.bench-new { background:var(--accent)!important; color:var(--panel)!important; box-shadow:none!important; }
-.bench-thread strong,.bench-folder-row strong { font-size:12px; }
-.bench-thread small { font-size:11px; }
+/* Console composer width. Tokens and shell live in styles.css. */
 .bench-thread-more { opacity:1; }
-.bench-message,.bench-markdown { font-size:14px; }
-.bench-control-card p { font-size:12px!important; }
-body[data-page=tasks] .bench-control-card { background:var(--panel); box-shadow:none; }
-body[data-page=tasks] .bench-composer { width:calc(100% - 40px); box-shadow:0 6px 22px #243b2d08; }
-@media(min-width:761px) { body[data-page=automations] main { padding:28px 32px 20px; } }
+body[data-page=tasks] .bench-composer { width:calc(100% - 40px); }
 @media(max-width:760px) {
-  body:not([data-page=tasks]) .topbar { height:52px; min-height:52px; margin-left:0; }
-  body[data-page=automations] main { padding:74px 16px 20px; }
-  body.show-workspace-nav .sidebar { top:52px; background:var(--panel); }
   body[data-page=tasks] .bench-composer { width:calc(100% - 20px); }
 }

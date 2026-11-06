@@ -20,14 +20,15 @@
       <div><h1>Codex Fleet</h1><span class="brand-kicker">控制台界面</span></div>
     </a>
     <div class="workspace-label"><span class="workspace-avatar">W</span><div><strong>我的工作空间</strong><small id="workspace-mode">CONTROL PLANE</small></div></div>
-    <span class="nav-label">工作空间</span>
     <nav class="tabs" aria-label="主导航">
-      <button id="flow-nav" data-view="orchestration" type="button" title="项目工作台"><span aria-hidden="true">◈</span>项目</button>
+      <span class="nav-label">工作</span>
       <button class="active" data-view="monitor" type="button"><span aria-hidden="true">◫</span>总览</button>
-      <button data-view="terminal" type="button" title="CLI 查看器"><span aria-hidden="true">⌘</span>CLI</button>
-      <button data-view="prompts" type="button"><span aria-hidden="true">✦</span>提示词</button>
+      <button id="flow-nav" data-view="orchestration" type="button" title="项目工作台"><span aria-hidden="true">◈</span>项目</button>
       <button data-view="tasks" type="button" title="控制台界面"><span aria-hidden="true">▤</span>控制台</button>
       <button id="automation-nav" data-view="automations" type="button" title="定时自动任务"><span aria-hidden="true">◷</span>自动任务</button>
+      <button data-view="prompts" type="button"><span aria-hidden="true">✦</span>提示词</button>
+      <span class="nav-label">运行</span>
+      <button data-view="terminal" type="button" title="CLI 查看器"><span aria-hidden="true">⌘</span>CLI</button>
       <button id="storage-nav" data-view="storage" type="button" title="存储空间"><span aria-hidden="true">▰</span>存储</button>
       <button id="local-import-nav" data-view="local-import" type="button" hidden><span aria-hidden="true">↙</span>导入</button>
       <button data-view="stats" type="button"><span aria-hidden="true">▥</span>统计</button>
@@ -58,7 +59,7 @@
     <section id="view-monitor" class="view active">
       <section class="hero-band monitor-hero">
         <div>
-          <span class="eyebrow">WORKSPACE OVERVIEW</span><h2>让想法持续向前。</h2>
+          <span class="eyebrow">WORKSPACE OVERVIEW</span><h2>运行总览</h2>
           <p id="monitor-subtitle">项目、会话和正在运行的 CLI，在这里连接。</p><p id="cluster-meta" class="cluster-meta">连接控制平面…</p>
         </div>
         <button class="primary create-shortcut" data-view="tasks" type="button">＋ 打开控制台</button>
@@ -92,7 +93,7 @@
     </section>
 
     <section id="view-orchestration" class="view" aria-label="项目工作台">
-      <header class="flow-top"><div><span class="eyebrow">PROJECT WORKSPACE</span><h2>让项目，接着向前。</h2><p>一个目标，或一份队列。每一轮都有交接，每一次推进都有依据。</p></div><div class="flow-top-actions"><button id="flow-migrate">迁移旧任务</button><button data-view="tasks">会话历史 ↗</button><button id="flow-new-project" class="primary">＋ 新建项目</button></div></header>
+      <header class="flow-top"><div><span class="eyebrow">PROJECT WORKSPACE</span><h2>项目工作台</h2><p>一个目标，或一份队列。每一轮都有交接，每一次推进都有依据。</p></div><div class="flow-top-actions"><button id="flow-migrate">迁移旧任务</button><button data-view="tasks">会话历史 ↗</button><button id="flow-new-project" class="primary">＋ 新建项目</button></div></header>
       <div id="flow-service" class="flow-service" role="status">正在读取项目状态…</div><div id="flow-error" class="flow-alert" role="alert" hidden></div><div id="flow-feedback" class="flow-alert flow-feedback" role="status" aria-live="polite" hidden></div>
       <div class="flow-shell"><aside class="flow-panel flow-rail"><h3>我的项目</h3><input id="flow-search" class="flow-filter" type="search" placeholder="查找项目" aria-label="查找项目"><select id="flow-mobile-project" class="flow-mobile-picker" aria-label="选择项目"></select><div id="flow-project-list"></div></aside><main class="flow-panel flow-main"><div id="flow-project-content"><div class="flow-empty"><strong>把下一步留给项目。</strong>选择已有工作目录，写下目标，即可建立持续交接。</div></div><section id="flow-calendar" class="flow-calendar" hidden></section></main><aside class="flow-panel flow-rules" id="flow-rules"><h3>运行规则</h3><p class="flow-muted">选择项目后可配置环境与工作时间。</p></aside></div>
       <dialog id="flow-project-dialog" class="flow-dialog"><form id="flow-project-form"><h3 id="flow-project-dialog-title">新建项目</h3><label>项目名称<input name="name" required maxlength="160" autocomplete="off"></label><label>已有工作目录<input name="canonical_workspace" required placeholder="/path/to/existing/project" autocomplete="off"></label><label>组织方式<select name="mode"><option value="queue">任务队列 · 按顺序推进</option><option value="continuous">长期目标 · 跨会话持续推进</option></select></label><label>会话策略<select name="session_strategy"><option value="new">每轮新会话交接</option><option value="resume">优先续接已保存的精确会话</option></select></label><label>项目默认验收<select name="review_policy"><option value="rules">规则验收 · 程序独立核验</option><option value="manual">人工验收 · 完成后等我通过</option><option value="self_report">自报完成 · 明确选择后自动推进</option></select></label><label>保留为长期目标的任务（切换模式时）<select name="retained_task_id"><option value="">当前任务</option></select></label><p class="flow-muted">多任务切为长期目标时，其余任务保留为已搁置；活动运行先收尾。</p><div class="flow-dialog-footer"><button type="button" data-flow-close>取消</button><button class="primary">保存项目</button></div></form></dialog>
@@ -107,7 +108,7 @@
     </section>
     <section id="view-automations" class="view" aria-label="自动任务启动器">
       <header class="auto-hero">
-        <div><span class="eyebrow">PLAN YOUR NEXT MOVE</span><h2>把时间，留给更重要的事。</h2><p>安排下一步，剩下的交给自动执行。</p></div>
+        <div><span class="eyebrow">AUTOMATIONS</span><h2>自动任务</h2><p>安排下一步，剩下的交给自动执行。</p></div>
         <div class="auto-hero-actions"><button id="auto-relay">批量安排 <span aria-hidden="true">↗</span></button><button class="primary" id="auto-new">＋ 新建任务</button></div>
       </header>
       <div class="auto-service-bar"><span id="auto-service" role="status">连接调度器…</span><span id="auto-zone-label"></span><button id="auto-refresh" aria-label="刷新自动任务">↻ 刷新</button></div>
@@ -127,7 +128,7 @@
       <div class="storage-page"><form id="storage-form"><label for="storage-location">选择目录</label><div class="storage-select"><select id="storage-location"></select><button id="storage-scan" class="primary">扫描</button></div><p id="storage-path" class="storage-note"></p></form><p id="storage-error" role="alert"></p><div id="storage-result"><div class="storage-empty">▰<h3>先选择一个项目</h3><p>扫描后查看大小分布和缓存清单。</p></div></div></div>
     </section>
     <section id="view-prompts" class="view">
-      <div class="page-heading"><div><span class="eyebrow">PROMPT LIBRARY</span><h2>好提示词，随手可用。</h2><p>保存常用指令，设置模型，快速开始下一次会话。</p></div><button id="prompt-new" class="primary">＋ 新建提示词</button></div>
+      <div class="page-heading"><div><span class="eyebrow">PROMPT LIBRARY</span><h2>提示词库</h2><p>保存常用指令，设置模型，快速开始下一次会话。</p></div><button id="prompt-new" class="primary">＋ 新建提示词</button></div>
       <div class="prompt-controls"><input id="prompt-search" type="search" placeholder="搜索标题、内容或项目…"><button id="prompt-favorites" aria-pressed="false">☆ 只看收藏</button><span id="prompt-count"></span></div><div id="prompt-library" class="prompt-library"></div>
     </section>
     <section id="view-terminal" class="view">

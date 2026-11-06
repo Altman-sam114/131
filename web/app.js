@@ -51,6 +51,9 @@ const TASK_ACTIONS = {
   failed: { start: false, stop: false, edit: false, delete: true },
   canceled: { start: false, stop: false, edit: false, delete: true },
 };
+// Fixed series identity; values come from --chart-* tokens so dark mode gets its own validated steps.
+const SERIES_COLORS = { throughput: 'var(--chart-1)', rx: 'var(--chart-2)', tx: 'var(--chart-3)', disk: 'var(--chart-4)' };
+
 const STATUS_LABELS = {
   running: '运行中',
   waiting_recovery: '等待恢复',
@@ -1373,10 +1376,10 @@ function drawStats(data) {
     return;
   }
   const lines = [
-    { key: 'throughput_bytes_per_sec', label: '吞吐', color: '#3b82f6', format: (v) => `${fmtBytes(v)}/s`, fill: true },
-    { key: 'traffic_rx_bytes_per_sec', label: 'RX', color: '#10b981', format: (v) => `${fmtBytes(v)}/s` },
-    { key: 'traffic_tx_bytes_per_sec', label: 'TX', color: '#06b6d4', format: (v) => `${fmtBytes(v)}/s` },
-    { key: 'ssd_write_bytes_per_sec', label: '磁盘写入', color: '#f43f5e', format: (v) => `${fmtBytes(v)}/s`, dash: '7 5' },
+    { key: 'throughput_bytes_per_sec', label: '吞吐', color: SERIES_COLORS.throughput, format: (v) => `${fmtBytes(v)}/s`, fill: true },
+    { key: 'traffic_rx_bytes_per_sec', label: 'RX', color: SERIES_COLORS.rx, format: (v) => `${fmtBytes(v)}/s` },
+    { key: 'traffic_tx_bytes_per_sec', label: 'TX', color: SERIES_COLORS.tx, format: (v) => `${fmtBytes(v)}/s` },
+    { key: 'ssd_write_bytes_per_sec', label: '磁盘写入', color: SERIES_COLORS.disk, format: (v) => `${fmtBytes(v)}/s`, dash: '7 5' },
   ];
   const latest = series.at(-1) || {};
   $('#stats-chart-pills').innerHTML = lines.map((line) => {
@@ -1538,14 +1541,14 @@ function renderInteractiveChart(selector, series, lines, options = {}) {
     renderEmptyChart(selector, '暂无统计采样');
     return;
   }
-  const palette = ['#3b82f6', '#10b981', '#f59e0b', '#f43f5e', '#8b5cf6'];
+  const palette = [SERIES_COLORS.throughput, SERIES_COLORS.rx, SERIES_COLORS.tx, SERIES_COLORS.disk];
   const maxValue = Math.max(1, ...cleanSeries.flatMap((p) => lines.map((line) => Number(p[line.key] || 0))));
   const plotWidth = width - dims.left - dims.right;
   const plotHeight = height - dims.top - dims.bottom;
   const safeId = selector.replace(/[^a-z0-9_-]+/gi, '-');
   const defs = `<defs>${lines.map((line, index) => {
     const color = line.color || palette[index % palette.length];
-    return `<linearGradient id="chart-fill-${safeId}-${index}" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="${color}" stop-opacity=".22"></stop><stop offset="100%" stop-color="${color}" stop-opacity="0"></stop></linearGradient>`;
+    return `<linearGradient id="chart-fill-${safeId}-${index}" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" style="stop-color:${color}" stop-opacity=".22"></stop><stop offset="100%" style="stop-color:${color}" stop-opacity="0"></stop></linearGradient>`;
   }).join('')}</defs>`;
   const yTicks = [0, .25, .5, .75, 1].map((ratio) => {
     const y = height - dims.bottom - ratio * plotHeight;
@@ -1565,18 +1568,18 @@ function renderInteractiveChart(selector, series, lines, options = {}) {
     const last = pointList.at(-1);
     const path = chartSmoothPath(pointList, line.tension ?? .32);
     const area = line.fill ? `<path d="${path} L ${last.x.toFixed(1)} ${(height - dims.bottom).toFixed(1)} L ${first.x.toFixed(1)} ${(height - dims.bottom).toFixed(1)} Z" class="chart-area" fill="url(#chart-fill-${safeId}-${index})"></path>` : '';
-    return `${area}<path d="${path}" class="chart-series" style="stroke:${color};stroke-dasharray:${line.dash || 'none'}"></path>${pointList.length === 1 ? `<circle cx="${last.x}" cy="${last.y}" r="3" fill="${color}"></circle>` : ''}`;
+    return `${area}<path d="${path}" class="chart-series" style="stroke:${color};stroke-dasharray:${line.dash || 'none'}"></path>${pointList.length === 1 ? `<circle cx="${last.x}" cy="${last.y}" r="3" style="fill:${color}"></circle>` : ''}`;
   }).join('');
   const legend = options.showLegend ? lines.map((line, index) => {
     const color = line.color || palette[index % palette.length];
     const latest = cleanSeries.at(-1) || {};
     const format = line.format || ((v) => compactValue(v));
-    return `<g transform="translate(${dims.left + index * (width > 500 ? 138 : 102)},${width > 500 ? 20 : 17})"><circle cx="0" cy="0" r="4" fill="${color}"></circle><text x="9" y="4" class="chart-label">${escapeHtml(line.label)}</text><text x="9" y="19" class="chart-axis">${escapeHtml(format(Number(latest[line.key] || 0)))}</text></g>`;
+    return `<g transform="translate(${dims.left + index * (width > 500 ? 138 : 102)},${width > 500 ? 20 : 17})"><circle cx="0" cy="0" r="4" style="fill:${color}"></circle><text x="9" y="4" class="chart-label">${escapeHtml(line.label)}</text><text x="9" y="19" class="chart-axis">${escapeHtml(format(Number(latest[line.key] || 0)))}</text></g>`;
   }).join('') : '';
   const hitWidth = Math.max(12, plotWidth / Math.max(cleanSeries.length, 1));
   const title = options.title ? `<text x="${width - dims.right}" y="${width > 500 ? 22 : 18}" text-anchor="end" class="chart-title">${escapeHtml(options.title)}</text>` : '';
-  const hoverDots = lines.map((line, index) => `<circle class="chart-hover-dot" data-key="${escapeHtml(line.key)}" r="${width > 500 ? 5 : 4}" fill="${line.color || palette[index % palette.length]}"></circle>`).join('');
-  svg.innerHTML = `${defs}<rect x="0" y="0" width="${width}" height="${height}" class="chart-bg"></rect><rect x="${dims.left}" y="${dims.top}" width="${plotWidth}" height="${plotHeight}" class="chart-plot"></rect>${title}<g>${yTicks}${xTicks}</g>${lineMarkup}${legend}<rect class="chart-x-band" fill="#6366f1" fill-opacity="0.07" x="${dims.left}" y="${dims.top}" width="${hitWidth.toFixed(1)}" height="${plotHeight}"></rect><line class="chart-hover-line" x1="${dims.left}" y1="${dims.top}" x2="${dims.left}" y2="${height - dims.bottom}"></line><text class="chart-crosshair-label" x="${dims.left}" y="${height - dims.bottom + 18}" text-anchor="middle"></text>${hoverDots}<rect class="chart-hit-surface" x="${dims.left}" y="${dims.top}" width="${plotWidth}" height="${plotHeight}" fill="transparent"></rect>`;
+  const hoverDots = lines.map((line, index) => `<circle class="chart-hover-dot" data-key="${escapeHtml(line.key)}" r="${width > 500 ? 5 : 4}" style="fill:${line.color || palette[index % palette.length]}"></circle>`).join('');
+  svg.innerHTML = `${defs}<rect x="0" y="0" width="${width}" height="${height}" class="chart-bg"></rect><rect x="${dims.left}" y="${dims.top}" width="${plotWidth}" height="${plotHeight}" class="chart-plot"></rect>${title}<g>${yTicks}${xTicks}</g>${lineMarkup}${legend}<rect class="chart-x-band" style="fill:var(--accent)" fill-opacity="0.07" x="${dims.left}" y="${dims.top}" width="${hitWidth.toFixed(1)}" height="${plotHeight}"></rect><line class="chart-hover-line" x1="${dims.left}" y1="${dims.top}" x2="${dims.left}" y2="${height - dims.bottom}"></line><text class="chart-crosshair-label" x="${dims.left}" y="${height - dims.bottom + 18}" text-anchor="middle"></text>${hoverDots}<rect class="chart-hit-surface" x="${dims.left}" y="${dims.top}" width="${plotWidth}" height="${plotHeight}" fill="transparent"></rect>`;
   bindChartTooltip(svg, cleanSeries, lines, dims, maxValue, { showShare: Boolean(options.showShare), hitWidth, footerExtra: options.footerExtra || '' });
 }
 
@@ -1646,7 +1649,7 @@ function bindChartTooltip(svg, series, lines, dims, maxValue, options = {}) {
       const value = Number(sample[line.key] || 0);
       const format = line.format || ((v) => compactValue(v));
       const share = options.showShare && total > 0 ? ` · ${((Math.max(0, value) / total) * 100).toFixed(1)}%` : '';
-      return `<div><span style="background:${line.color || '#3b82f6'}"></span><strong>${escapeHtml(line.label)}</strong><em>${escapeHtml(format(value))}${share}</em></div>`;
+      return `<div><span style="background:${line.color || SERIES_COLORS.throughput}"></span><strong>${escapeHtml(line.label)}</strong><em>${escapeHtml(format(value))}${share}</em></div>`;
     }).join('');
     const footer = [`采样点 ${idx + 1} / ${series.length}`, options.footerExtra].filter(Boolean).join(' · ');
     tooltip.innerHTML = `<header>${escapeHtml(fmtChartTime(sample.ts))}</header>${rows}<footer>${escapeHtml(footer)}</footer>`;
@@ -1699,13 +1702,13 @@ function renderStatusDistribution(data) {
     return;
   }
   const colors = {
-    running: '#3b82f6',
-    waiting_recovery: '#f59e0b',
-    pending: '#8b5cf6',
-    queued: '#06b6d4',
-    succeeded: '#10b981',
-    failed: '#f43f5e',
-    canceled: '#64748b',
+    running: 'var(--chart-1)',
+    waiting_recovery: 'var(--amber)',
+    pending: 'var(--muted)',
+    queued: 'var(--chart-3)',
+    succeeded: 'var(--green)',
+    failed: 'var(--red)',
+    canceled: 'var(--border-bright)',
   };
   const sortedEntries = entries.sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
   let angle = -Math.PI / 2;
@@ -1718,21 +1721,21 @@ function renderStatusDistribution(data) {
     const nextAngle = angle + (count / total) * Math.PI * 2;
     const path = donutPath(cx, cy, outer, inner, angle, nextAngle);
     angle = nextAngle;
-    return `<path class="donut-slice" data-status="${escapeHtml(status)}" data-count="${count}" data-total="${total}" d="${path}" fill="${colors[status] || '#94a3b8'}"></path>`;
+    return `<path class="donut-slice" data-status="${escapeHtml(status)}" data-count="${count}" data-total="${total}" d="${path}" data-color="${colors[status] || 'var(--muted)'}" style="fill:${colors[status] || 'var(--muted)'}"></path>`;
   }).join('');
   const legend = sortedEntries.slice(0, 6).map(([status, value], index) => {
-    const color = colors[status] || '#94a3b8';
+    const color = colors[status] || 'var(--muted)';
     const x = 168 + (index % 2) * 118;
     const y = 40 + Math.floor(index / 2) * 24;
     const pct = total ? ((Number(value || 0) / total) * 100).toFixed(0) : '0';
-    return `<g transform="translate(${x},${y})"><circle cx="0" cy="0" r="4" fill="${color}"></circle><text x="9" y="4" class="chart-label">${escapeHtml(STATUS_LABELS[status] || status)} ${escapeHtml(value)}</text><text x="9" y="18" class="chart-axis">${pct}%</text></g>`;
+    return `<g transform="translate(${x},${y})"><circle cx="0" cy="0" r="4" style="fill:${color}"></circle><text x="9" y="4" class="chart-label">${escapeHtml(STATUS_LABELS[status] || status)} ${escapeHtml(value)}</text><text x="9" y="18" class="chart-axis">${pct}%</text></g>`;
   }).join('');
-  svg.innerHTML = `<rect x="0" y="0" width="420" height="150" class="chart-bg"></rect>${slices}<circle cx="${cx}" cy="${cy}" r="${inner - 2}" fill="var(--panel)"></circle><text x="${cx}" y="${cy - 2}" text-anchor="middle" class="chart-title">${fmt.format(total)}</text><text x="${cx}" y="${cy + 15}" text-anchor="middle" class="chart-axis">tasks</text>${legend}`;
+  svg.innerHTML = `<rect x="0" y="0" width="420" height="150" class="chart-bg"></rect>${slices}<circle cx="${cx}" cy="${cy}" r="${inner - 2}" style="fill:var(--panel)"></circle><text x="${cx}" y="${cy - 2}" text-anchor="middle" class="chart-title">${fmt.format(total)}</text><text x="${cx}" y="${cy + 15}" text-anchor="middle" class="chart-axis">tasks</text>${legend}`;
   if (detail) {
     detail.innerHTML = sortedEntries.map(([status, value]) => {
       const count = Number(value || 0);
       const pct = total ? (count / total) * 100 : 0;
-      const color = colors[status] || '#94a3b8';
+      const color = colors[status] || 'var(--muted)';
       return `<div class="status-detail-row" data-status="${escapeHtml(status)}"><span><i style="background:${color}"></i>${escapeHtml(STATUS_LABELS[status] || status)}</span><strong>${fmt.format(count)}</strong><em>${pct.toFixed(1)}%</em><b style="--bar:${pct.toFixed(2)}%;--bar-color:${color}"></b></div>`;
     }).join('');
   }
@@ -1747,7 +1750,7 @@ function renderStatusDistribution(data) {
       const status = slice.dataset.status || '-';
       const count = Number(slice.dataset.count || 0);
       const pct = total ? ((count / total) * 100).toFixed(1) : '0.0';
-      const color = slice.getAttribute('fill') || '#94a3b8';
+      const color = slice.dataset.color || 'var(--muted)';
       tooltip.innerHTML = `<header>任务状态</header><div><span style="background:${color}"></span><strong>${escapeHtml(STATUS_LABELS[status] || status)}</strong><em>${fmt.format(count)} · ${pct}%</em></div>`;
       tooltip.classList.add('show');
       const rect = slice.getBoundingClientRect();
@@ -1773,10 +1776,10 @@ function renderStatsTables(data) {
   $('#task-speed-value').textContent = `${latest.task_completion_rate_per_min || 0}/min`;
   $('#network-value').textContent = `RX ${fmtBytes(latest.traffic_rx_bytes_per_sec || 0)}/s · TX ${fmtBytes(latest.traffic_tx_bytes_per_sec || 0)}/s`;
   $('#disk-value').textContent = `${fmtBytes(diskIo.write_bytes_per_sec || latest.ssd_write_bytes_per_sec || 0)}/s`;
-  renderMiniChart('#throughput-chart', series, [{ key: 'throughput_bytes_per_sec', label: '吞吐', color: '#3b82f6', format: (v) => `${fmtBytes(v)}/s`, fill: true }]);
-  renderMiniChart('#task-speed-chart', series, [{ key: 'task_completion_rate_per_min', label: '完成/min', color: '#8b5cf6', format: (v) => `${Number(v || 0).toFixed(2)}/min`, fill: true }]);
-  renderMiniChart('#network-chart', series, [{ key: 'traffic_rx_bytes_per_sec', label: 'RX', color: '#10b981', format: (v) => `${fmtBytes(v)}/s`, fill: true }, { key: 'traffic_tx_bytes_per_sec', label: 'TX', color: '#06b6d4', format: (v) => `${fmtBytes(v)}/s` }]);
-  renderMiniChart('#disk-chart', series, [{ key: 'ssd_write_bytes_per_sec', label: '写入', color: '#f43f5e', format: (v) => `${fmtBytes(v)}/s`, fill: true }, { key: 'ssd_read_bytes_per_sec', label: '读取', color: '#f97316', format: (v) => `${fmtBytes(v)}/s` }]);
+  renderMiniChart('#throughput-chart', series, [{ key: 'throughput_bytes_per_sec', label: '吞吐', color: SERIES_COLORS.throughput, format: (v) => `${fmtBytes(v)}/s`, fill: true }]);
+  renderMiniChart('#task-speed-chart', series, [{ key: 'task_completion_rate_per_min', label: '完成/min', color: SERIES_COLORS.throughput, format: (v) => `${Number(v || 0).toFixed(2)}/min`, fill: true }]);
+  renderMiniChart('#network-chart', series, [{ key: 'traffic_rx_bytes_per_sec', label: 'RX', color: SERIES_COLORS.rx, format: (v) => `${fmtBytes(v)}/s`, fill: true }, { key: 'traffic_tx_bytes_per_sec', label: 'TX', color: SERIES_COLORS.tx, format: (v) => `${fmtBytes(v)}/s` }]);
+  renderMiniChart('#disk-chart', series, [{ key: 'ssd_write_bytes_per_sec', label: '写入', color: SERIES_COLORS.disk, format: (v) => `${fmtBytes(v)}/s`, fill: true }, { key: 'ssd_read_bytes_per_sec', label: '读取', color: 'var(--chart-5)', format: (v) => `${fmtBytes(v)}/s` }]);
   renderStatusDistribution(data);
 }
 
@@ -2440,11 +2443,13 @@ function refreshAll(force = false) {
       if ($('#view-users').classList.contains('active')) await refreshPlatformPanels();
       $('#connection-status').textContent = `已同步 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
       $('#connection-status').classList.remove('error');
+      $('#connection-status').classList.add('synced');
       $('#connection-banner').hidden = true;
       document.dispatchEvent(new CustomEvent('fleet:sync'));
     } while (refreshRequested);
   })().catch((err) => {
     $('#connection-status').textContent = '连接异常';
+    $('#connection-status').classList.remove('synced');
     $('#connection-status').classList.add('error');
     $('#connection-banner').textContent = `刷新失败，当前显示的是最近一次数据。${err.message}；将自动重试。`;
     $('#connection-banner').hidden = false;
@@ -2806,7 +2811,9 @@ $('#monitor-problem-only').addEventListener('change', (event) => {
 });
 $$('[data-view]').forEach((btn) => { btn.onclick = () => setView(btn.dataset.view); if(!btn.title)btn.title=btn.textContent.trim(); });
 $('#workspace-menu-toggle').onclick=()=>{const open=document.body.classList.toggle('show-workspace-nav');$('#workspace-menu-toggle').setAttribute('aria-expanded',String(open));$('#workspace-nav-backdrop').hidden=!open;};
-$('#workspace-nav-backdrop').onclick=()=>{document.body.classList.remove('show-workspace-nav');$('#workspace-menu-toggle').setAttribute('aria-expanded','false');$('#workspace-nav-backdrop').hidden=true;};
+function closeWorkspaceNav(){document.body.classList.remove('show-workspace-nav');$('#workspace-menu-toggle').setAttribute('aria-expanded','false');$('#workspace-nav-backdrop').hidden=true;}
+$('#workspace-nav-backdrop').onclick=closeWorkspaceNav;
+document.addEventListener('keydown',(event)=>{if(event.key==='Escape'&&document.body.classList.contains('show-workspace-nav')){closeWorkspaceNav();$('#workspace-menu-toggle').focus();}});
 $$('[data-user-tab-target]').forEach((btn) => {
   btn.onclick = () => setUserTab(btn.dataset.userTabTarget);
   btn.addEventListener('keydown', (event) => {

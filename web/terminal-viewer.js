@@ -19,7 +19,7 @@ const terminalViewer = (() => {
     $id('live-screen').replaceChildren();
     term=new Terminal({cols:120,rows:32,disableStdin:true,scrollback:1500,cursorBlink:false,
       fontFamily:'"SFMono-Regular", Menlo, Consolas, monospace',fontSize:12,lineHeight:1.25,
-      theme:{background:'#101729',foreground:'#dce4f5',cursor:'#a5b4fc',selectionBackground:'#5364a766',black:'#101729',red:'#ff7e90',green:'#5ee3ad',yellow:'#f7cd76',blue:'#89a9ff',magenta:'#ce9cff',cyan:'#71d6eb',white:'#e9eefb'}});
+      theme:{background:'#111a16',foreground:'#dbe6df',cursor:'#7fc6a2',selectionBackground:'#7fc6a240',black:'#111a16',red:'#ee9b97',green:'#86cfa5',yellow:'#e3b766',blue:'#8fb9e6',magenta:'#d6a2c8',cyan:'#7ccfc4',white:'#e8efe9'}});
     term.open($id('live-screen'));
     if(term.textarea){term.textarea.readOnly=true;term.textarea.setAttribute('aria-label','只读 CLI 终端');}
     resize();

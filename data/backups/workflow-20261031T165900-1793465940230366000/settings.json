@@ -1,0 +1,48 @@
+{
+  "statistics_enabled": true,
+  "audit_enabled": true,
+  "use_external_codex_config": false,
+  "external_codex_path": "",
+  "codex_mount_path": "/root/.codex",
+  "default_command": "codex exec --sandbox danger-full-access --skip-git-repo-check",
+  "default_model": "gpt-5.6-luna",
+  "default_reasoning_effort": "high",
+  "default_fast_mode": false,
+  "default_project_root": "/Users/a114514/Desktop/codex/k8scodex/codex",
+  "auto_create_project_dir": true,
+  "api_key_monitor_enabled": true,
+  "api_probe_interval": "5m",
+  "api_probe_model": "gpt-5.6-luna",
+  "local_mac_execution_mode": "normal",
+  "auto_recover_enabled": true,
+  "recovery_beast_mode": false,
+  "recover_delay_seconds": 60,
+  "recovery_max_window": 16,
+  "recovery_confirm_seconds": 20,
+  "recovery_backoff_seconds": 60,
+  "session_stall_timeout_seconds": 300.0,
+  "local_docker_mode": true,
+  "throughput_scheduler_enabled": true,
+  "throughput_max_concurrent": 8,
+  "throughput_min_concurrent": 1,
+  "throughput_beast_mode": false,
+  "throughput_probe_interval": 5.0,
+  "local_keep_one_running": true,
+  "stats_window": "5m",
+  "users_enabled": true,
+  "current_user": "admin",
+  "current_role": "admin",
+  "user_workspace_root": "",
+  "users": [
+    {
+      "name": "admin",
+      "role": "admin",
+      "group": "platform"
+    },
+    {
+      "name": "developer",
+      "role": "user",
+      "group": "default"
+    }
+  ]
+}

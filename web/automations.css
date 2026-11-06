@@ -369,7 +369,7 @@
   .auto-editor-schedule { border-left:0; border-top:1px solid var(--border); }
   .auto-dialog-header,.auto-editor-main,.auto-editor-schedule,.auto-relay-body,.auto-folder-body,.auto-reschedule-body { padding:20px; }
   .auto-dialog-header h2 { font-size:21px; }
-  .auto-dialog-header .eyebrow { font-size:8px; letter-spacing:1.2px; }
+  .auto-dialog-header .eyebrow { font-size:10px; letter-spacing:1.2px; }
   .auto-dialog input:not([type=checkbox]),.auto-dialog select,.auto-dialog textarea { font-size:16px; }
   .auto-dialog-footer { padding:14px 18px; gap:8px; flex-wrap:wrap; }
   .auto-dialog-footer>p:not(:empty) { flex-basis:100%; margin-bottom:3px; }

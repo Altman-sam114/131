@@ -1,0 +1,10 @@
+{
+  "created_at": 1793465940.230519,
+  "files": [
+    "platform.db",
+    "automations.db",
+    "tasks.json",
+    "settings.json"
+  ],
+  "sqlite_method": "sqlite3.Connection.backup"
+}

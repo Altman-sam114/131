@@ -124,7 +124,7 @@ const taskWorkbench = (() => {
   }
   function renderHeader(){
     const t=selected,m=t?.metadata||{},running=active(t),future=Number(m.start_at)>Date.now()/1000;
-    $b('bench-title').textContent=t?.title||'今天想完成什么？';$b('bench-path').textContent=selectedPath||'新会话 · 默认工作目录';
+    $b('bench-title').textContent=t?.title||'今天想完成什么？';$b('bench-path').textContent=selectedPath?`▱ ${selectedPath.split(/[\\/]/).filter(Boolean).pop()||selectedPath}`:'新会话 · 默认工作目录';$b('bench-path').title=selectedPath||'';
     $b('bench-status').innerHTML=t?statusBadge(t.status):'<span class="bench-new-label">NEW SESSION</span>';
     $b('bench-stop').hidden=!running;$b('bench-stop').textContent=future?'取消预约':'■ 停止';
     $b('bench-start').hidden=!t||!['pending','waiting_recovery'].includes(t.status);$b('bench-start').textContent=future?'立即启动':'▶ 启动';
@@ -178,7 +178,7 @@ const taskWorkbench = (() => {
   }
   async function action(name){if(!selected||busy)return;busy=true;renderHeader();try{await tuningSave;const config=name==='start'&&selected.status==='pending'?{model:$b('bench-model').value,reasoning_effort:$b('bench-effort').value}:{};const data=await api(`/api/tasks/${selected.id}/${name}`,{method:'POST',body:JSON.stringify(config)});selected=data.task;renderHeader();await load();}catch(err){error(err);}finally{busy=false;renderHeader();}}
   function switchTab(next){tab=next;$b('bench-feed').hidden=next!=='conversation';$b('bench-terminal').hidden=next!=='terminal';document.querySelectorAll('[data-bench-tab]').forEach(b=>b.classList.toggle('selected',b.dataset.benchTab===next));
-    if(next==='terminal'&&!terminal){terminal=new Terminal({cols:120,rows:32,disableStdin:true,scrollback:1200,fontSize:11,theme:{background:'#101522',foreground:'#e4eaf5'}});terminal.open($b('bench-terminal-screen'));if(terminal.textarea)terminal.textarea.readOnly=true;}
+    if(next==='terminal'&&!terminal){terminal=new Terminal({cols:120,rows:32,disableStdin:true,scrollback:1200,fontSize:11,theme:{background:'#111a16',foreground:'#dbe6df',cursor:'#7fc6a2',selectionBackground:'#7fc6a240'}});terminal.open($b('bench-terminal-screen'));if(terminal.textarea)terminal.textarea.readOnly=true;}
     schedule(0);
   }
   async function readTerminal(request){if(external(selected))return;if(!selected){$b('bench-terminal-notice').textContent='启动任务后，CLI 输出将出现在这里。';return;}
@@ -301,6 +301,7 @@ const taskWorkbench = (() => {
   modelOptions.addEventListener('click',event=>{const button=event.target.closest('[data-model]');if(!button)return;$b('bench-model').value=button.dataset.model;$b('bench-model').dispatchEvent(new Event('change',{bubbles:true}));syncSettingPicker();});
   $b('bench-effort-range').oninput=()=>{$b('bench-effort').value=effortValues[Number($b('bench-effort-range').value)]||'';$b('bench-effort').dispatchEvent(new Event('change',{bubbles:true}));syncSettingPicker();};
   document.addEventListener('click',event=>{if(!$b('bench-settings-popover').hidden&&!event.target.closest('#bench-settings-popover,#bench-model-trigger,#bench-effort-trigger'))closeSettingPicker();});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$b('bench-settings-popover').hidden){closeSettingPicker();$b('bench-model-trigger').focus();}});
   for(const id of ['bench-model','bench-effort'])$b(id).onchange=()=>{
     if(id==='bench-model')window.CodexCatalog?.tune('bench-model','bench-effort');
     syncSettingPicker();
