@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
 import sqlite3
 import time
 from pathlib import Path
 
 from .codex_adapter.catalog import CatalogError, CatalogService, build_catalog_context, simulator_catalog
+from .codex_adapter.launch import _policy_config, _tuning_config
+from .platform_compat import command_argv
 from .orchestration.service import ProjectOrchestrator
 from .orchestration.models import WorkflowError
 from .orchestration_runner import TaskManagerRunner
@@ -57,7 +58,8 @@ def initialize(control):
         existing = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_schema_migrations'").fetchone()
         version = conn.execute("select coalesce(max(version),0) from workflow_schema_migrations").fetchone()[0] if existing else 0
     control.workflow_backup = backup_legacy(control) if version < SCHEMA_VERSION else None
-    control.catalog = CatalogService(cache_path=db, discoverer=lambda context: discover_catalog(control, context))
+    control.catalog = CatalogService(cache_path=db, ttl_seconds=60,
+                                     discoverer=lambda context: discover_catalog(control, context))
     control.workflow = ProjectOrchestrator(db, runner=None if control.settings.mode == 'simulator' else TaskManagerRunner(control),
                                           max_concurrent=control.manager._throughput_sched.max_concurrent,
                                           legacy_active=lambda: legacy_active(control),
@@ -78,7 +80,8 @@ def discover_catalog(control, context):
             'env':dict(control.settings.extra_env), 'force':True})
         if not data.get('available') or data.get('freshness') != 'fresh':
             raise DiscoveryError('worker_catalog_unavailable', '执行 Worker 暂不能提供当前配置的模型目录；请检查或更新 Worker')
-        return {'models':data['models'], 'source':'worker/'+data['source'], 'execution_context':data['context']}
+        return {'models':data['models'], 'source':'worker/'+data['source'], 'execution_context':data['context'],
+                'semantics':data.get('semantics'), 'warning':data.get('warning')}
     return AppServerCatalogClient().discover(context)
 
 
@@ -89,20 +92,26 @@ def catalog_context(control, owner, project=None):
         ref = {'model_id': ref}
     command = control.ui_settings.get('default_command') or control.settings.default_command
     try:
-        words = shlex.split(command)
+        words = command_argv(command, windows=control.settings.mode == 'local-win')
         binary = words[0] if words else 'codex'
     except ValueError:
         binary = 'codex'
         words = [binary]
     profile = ref.get('profile')
     overrides = []
-    for index, word in enumerate(words[:-1]):
-        if word in {'-p', '--profile'} and not profile:
-            profile = words[index + 1]
-        if word in {'-c', '--config'}:
-            from .codex_adapter.launch import _policy_config, _tuning_config
-            if not (_policy_config(words[index + 1]) or _tuning_config(words[index + 1])):
-                overrides.append(words[index + 1])
+    args = iter(words[1:])
+    for word in args:
+        value = None
+        if word in {'-p', '--profile', '-c', '--config'}:
+            value = next(args, None)
+        elif word.startswith(('--profile=', '--config=')):
+            word, value = word.split('=', 1)
+        elif word.startswith('-c') and not word.startswith('--'):
+            word, value = '-c', word[2:]
+        if value and word in {'-p', '--profile'} and not profile:
+            profile = value
+        if value and word in {'-c', '--config'} and not (_policy_config(value) or _tuning_config(value)):
+            overrides.append(value)
     home = (control.ui_settings.get('external_codex_path') if control.ui_settings.get('use_external_codex_config') else None)
     home = home or control.settings.extra_env.get('CODEX_HOME') or os.environ.get('CODEX_HOME') or str(Path.home() / '.codex')
     execution_target = 'local' if control.settings.mode in {'simulator', 'local', 'local-win'} and not (

@@ -1,7 +1,7 @@
 """Read-only Codex model discovery, isolated by the effective execution context.
 
-Only ``initialize``, ``initialized`` and ``model/list`` are sent to app-server.
-No inference, entitlement probe, thread or turn is created here.  Worker callers
+Discovery uses read-only app-server methods and a custom provider's model list.
+No inference, entitlement probe, thread or turn is created here. Worker callers
 must supply an execution-side discoverer; their context is never run locally.
 """
 
@@ -23,6 +23,10 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from ..platform_compat import windows_process_argv
 
 try:
     import tomllib
@@ -34,6 +38,83 @@ MAX_RPC_LINE = 4 * 1024 * 1024
 MAX_CATALOG_BYTES = 8 * 1024 * 1024
 MAX_MODELS = 10000
 MAX_PAGES = 100
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _provider_models(context: CatalogContext, provider: Mapping) -> list[dict]:
+    """Read an OpenAI-compatible catalog from the configured gateway origin."""
+    base = urlsplit(provider['base_url'])
+    if base.scheme not in {'http', 'https'} or not base.hostname or base.username is not None:
+        raise ValueError('Invalid provider URL')
+    url = urlunsplit(base._replace(path=base.path.rstrip('/') + '/models', fragment=''))
+    headers = dict(provider.get('http_headers') or {})
+    headers.update({name: context.env[key] for name, key in (provider.get('env_http_headers') or {}).items()
+                    if key in context.env})
+    headers['Accept'] = 'application/json'
+    env_key = provider.get('env_key')
+    token = context.env.get(env_key) if env_key else provider.get('experimental_bearer_token')
+    if not token and not env_key and provider.get('requires_openai_auth'):
+        # CC Switch can stash a provider API key here. ChatGPT OAuth stays with Codex.
+        try:
+            with (Path(context.codex_home) / 'auth.json').open('rb') as stream:
+                auth = json.loads(stream.read(MAX_RPC_LINE))
+            if isinstance(auth, dict) and not auth.get('tokens') and auth.get('auth_mode') in {None, 'apikey'}:
+                token = auth.get('OPENAI_API_KEY')
+        except (OSError, ValueError):
+            pass
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    with build_opener(_NoRedirect()).open(Request(url, headers=headers), timeout=3) as response:
+        raw = response.read(MAX_CATALOG_BYTES + 1)
+    if len(raw) > MAX_CATALOG_BYTES:
+        raise ValueError('Provider catalog too large')
+    payload = json.loads(raw)
+    rows = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) > MAX_MODELS:
+        raise ValueError('Invalid provider catalog')
+    models = {}
+    for row in rows:
+        model_id = row.get('id') if isinstance(row, dict) else None
+        if not isinstance(model_id, str) or not model_id.strip() or len(model_id) > 2048:
+            continue
+        label = row.get('display_name') or row.get('name')
+        models[model_id] = {'id': model_id, 'model': model_id,
+                            'displayName': label if isinstance(label, str) else model_id,
+                            'catalogSource': 'provider'}
+    if not models:
+        raise ValueError('Empty provider catalog')
+    return list(models.values())
+
+
+def _effective_catalog(context: CatalogContext, models: list[dict], config: Mapping) -> dict:
+    result = {'models': models, 'source': 'model/list', 'semantics': 'codex_picker'}
+    model_id = config.get('model')
+    provider_id = config.get('model_provider')
+    provider = (config.get('model_providers') or {}).get(provider_id) or {}
+    if isinstance(model_id, str) and model_id.strip():
+        if not any(model_id in (row.get('id'), row.get('model')) for row in models):
+            models = [*models, {'id': model_id, 'model': model_id, 'displayName': model_id,
+                                'catalogSource': 'codex_config'}]
+        models = [{**row, 'isDefault': model_id in (row.get('id'), row.get('model'))} for row in models]
+        result['models'] = models
+    if (provider_id not in {None, 'openai'} and provider.get('base_url')
+            and not (config.get('model_catalog_json') or provider.get('model_catalog_url'))):
+        try:
+            routes = _provider_models(context, provider)
+        except (OSError, ValueError, TypeError, AttributeError):
+            result['warning'] = 'provider_catalog_unavailable'
+        else:
+            native = {row.get('model', row.get('id')): row for row in models}
+            merged = [{**native.get(row['model'], row), 'hidden': False, 'catalogSource': 'provider',
+                       'isDefault': row['model'] == model_id} for row in routes]
+            if model_id in native and all(row['model'] != model_id for row in merged):
+                merged.insert(0, {**native[model_id], 'hidden': False, 'catalogSource': 'codex_config'})
+            result.update(models=merged, source='provider/models', semantics='provider_catalog')
+    return result
 
 
 class CatalogError(ValueError):
@@ -329,7 +410,11 @@ class AppServerCatalogClient:
             for override in context.overrides:
                 argv.extend(("-c", override))
         try:
-            return self._app_server(context, argv)
+            discovered = self._app_server(context, argv)
+            config = discovered.pop('_config', None)
+            if isinstance(config, dict):
+                discovered.update(_effective_catalog(context, discovered['models'], config))
+            return discovered
         except DiscoveryError as exc:
             # Only a missing protocol/command allows a raw-catalog downgrade.
             # Authentication, transport and invalid metadata errors stay errors.
@@ -380,6 +465,8 @@ class AppServerCatalogClient:
                 pass
 
         try:
+            if os.name == 'nt':
+                argv = windows_process_argv(argv, env=context.env)
             process = subprocess.Popen(argv, cwd=context.cwd, env=dict(context.env), stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                        encoding="utf-8", errors="replace", bufsize=1)
@@ -441,8 +528,18 @@ class AppServerCatalogClient:
                     raise DiscoveryError("catalog_limit", "Codex model catalog exceeded its size limit.")
                 cursor = response.get("nextCursor")
                 if cursor is None or cursor == "":
-                    return {"models": models, "source": "model/list", "semantics": "codex_picker",
-                            "cli_version": context.cli_version}
+                    result = {"models": models, "source": "model/list", "semantics": "codex_picker",
+                              "cli_version": context.cli_version}
+                    # The CLI owns profile, override and trust resolution. Use its
+                    # effective configuration when there is a configuration to resolve.
+                    if context.overrides or context.profile or (Path(context.codex_home) / "config.toml").is_file():
+                        try:
+                            config = request(MAX_PAGES + 2, "config/read", {"includeLayers": False})
+                            if isinstance(config, dict):
+                                result["_config"] = config.get("config")
+                        except DiscoveryError:
+                            pass  # Older CLIs can still provide their picker list.
+                    return result
                 if not isinstance(cursor, str) or cursor in seen_cursors:
                     raise DiscoveryError("invalid_pagination", "Codex returned a repeated or invalid catalog cursor.")
                 seen_cursors.add(cursor)
@@ -462,7 +559,10 @@ class AppServerCatalogClient:
         process = None
         output: queue.Queue = queue.Queue(maxsize=1)
         try:
-            process = subprocess.Popen(list(context.debug_models_argv), cwd=context.cwd, env=dict(context.env),
+            argv = list(context.debug_models_argv)
+            if os.name == 'nt':
+                argv = windows_process_argv(argv, env=context.env)
+            process = subprocess.Popen(argv, cwd=context.cwd, env=dict(context.env),
                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
             def read_output():
@@ -617,8 +717,11 @@ class CatalogService:
                     snapshot["execution_context"] = {k:v for k,v in discovered["execution_context"].items() if k in {"binary","codex_home","os_user","host_id","cwd","profile","cli_version","fingerprint","execution_target"}}
                 if discovered.get("warning"):
                     # Warnings are platform strings, never raw stderr/errors.
-                    snapshot["warning"] = ("Raw debug catalog; visibility and capabilities may differ from the native picker."
-                                           if source == "debug models" else "Execution-side model discovery supplied a compatibility warning.")
+                    if discovered["warning"] == "provider_catalog_unavailable":
+                        snapshot["warning"] = "provider_catalog_unavailable"
+                    else:
+                        snapshot["warning"] = ("Raw debug catalog; visibility and capabilities may differ from the native picker."
+                                               if source == "debug models" else "Execution-side model discovery supplied a compatibility warning.")
                 if context.cache_key() != key:
                     raise DiscoveryError("context_changed", "Execution configuration changed during discovery; refresh this context again.")
                 self._save(key, snapshot)

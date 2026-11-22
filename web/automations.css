@@ -16,16 +16,16 @@
 #auto-service.online:before { background:var(--green); box-shadow:0 0 0 3px var(--green-soft); }
 #auto-service.offline { color:var(--red); }
 #auto-service.offline:before { background:var(--red); }
-.auto-service-bar button { margin-left:auto; padding:3px 8px; min-height:28px; border:0; background:none; color:var(--muted); font-size:11px; }
+.auto-service-bar button { padding:3px 8px; min-height:28px; border:0; background:none; color:var(--muted); font-size:11px; }
+#auto-refresh { margin-left:auto; }
+#view-automations .auto-danger,.auto-dialog .auto-danger { color:var(--red); }
+#view-automations .auto-danger:hover,.auto-dialog .auto-danger:hover { background:var(--red-soft); }
 #auto-error,#auto-feedback { padding:12px 16px; border:1px solid var(--border); border-radius:9px; font-size:13px; margin:0 0 16px; overflow-wrap:anywhere; }
 #auto-error { color:var(--red); background:var(--red-soft); }
 #auto-feedback { color:var(--green); background:var(--green-soft); }
 .auto-stats { display:grid; grid-template-columns:1.4fr 1fr 1fr; border:1px solid var(--border); border-radius:14px; background:var(--panel); overflow:hidden; margin-bottom:24px; }
 .auto-stats article { min-width:0; display:flex; gap:14px; align-items:center; padding:20px 22px; }
 .auto-stats article+article { border-left:1px solid var(--border); }
-.auto-stat-symbol { display:grid; place-items:center; width:40px; height:40px; border-radius:12px; background:var(--accent-soft); color:var(--accent); flex-shrink:0; font-size:22px; }
-.auto-stats article:nth-child(2) .auto-stat-symbol { background:var(--bg-elev); color:var(--ink-dim); }
-.auto-stats article:nth-child(3) .auto-stat-symbol { background:var(--amber-soft); color:var(--amber); }
 .auto-stats article>div { min-width:0; flex:1; }
 .auto-stats article>div>span { display:block; font-size:11px; color:var(--muted); margin-bottom:3px; }
 .auto-stats strong { display:block; color:var(--ink); font-size:23px; line-height:1.5; font-weight:600; letter-spacing:-.6px; font-variant-numeric:tabular-nums; }
@@ -278,6 +278,15 @@
 .auto-confirm-dialog h2 { font-size:20px; margin:0 0 12px; overflow-wrap:anywhere; }
 .auto-confirm-dialog p { font-size:13px; color:var(--muted); line-height:1.9; }
 .auto-confirm-dialog form { display:flex; justify-content:flex-end; gap:9px; margin-top:24px; }
+.auto-list-dialog[open] { display:flex; flex-direction:column; max-width:620px; }
+.auto-list-dialog .auto-dialog-header,.auto-list-dialog .auto-dialog-footer { flex-shrink:0; }
+.auto-list-dialog-body { padding:16px 28px; min-height:0; overflow-y:auto; }
+#auto-recovery-plans { list-style:none; padding:0; margin:0; }
+#auto-recovery-plans li { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:5px 12px; padding:12px 0; overflow-wrap:anywhere; font-size:13px; }
+#auto-recovery-plans li+li { border-top:1px solid var(--border); }
+#auto-recovery-plans span,#auto-recovery-plans time { color:var(--muted); font-size:12px; }
+#auto-recovery-plans span { grid-row:2; }
+#auto-recovery-plans time { grid-column:2; grid-row:1; }
 @keyframes auto-enter { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
 #view-automations.active .auto-hero,#view-automations.active .auto-stats { animation:auto-enter .35s ease-out both; }
 #view-automations.active .auto-stats { animation-delay:.05s; }
@@ -289,7 +298,6 @@
   .auto-calendar-event strong { font-size:11px; }
   .auto-cards { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .auto-stats article { padding:17px; gap:10px; }
-  .auto-stat-symbol { width:33px; height:33px; font-size:18px; }
   .auto-library>.auto-section-head { flex-wrap:wrap; }
 }
 @media(max-width:1000px) {
@@ -335,7 +343,6 @@
   .auto-stats article:first-child>button { display:block; }
   .auto-stats article>div>small { display:none; }
   .auto-stats strong { font-size:21px; }
-  .auto-stat-symbol { width:32px; height:32px; }
   .auto-workspace-nav { gap:22px; margin-bottom:18px; }
   .auto-workspace-nav>span { display:none; }
   .auto-calendar-panel>.auto-section-head { padding:17px 14px; }
@@ -391,3 +398,8 @@
   .auto-empty-library { padding:40px 20px; }
 }
 @media(prefers-reduced-motion:reduce) { #view-automations *, .auto-dialog * { animation:none!important; transition:none!important; scroll-behavior:auto!important; } }
+
+.auto-model-field { min-width: 0; }
+.auto-model-field select { width: 100%; text-overflow: ellipsis; }
+.auto-model-field > input { margin-top: 6px; }
+.auto-catalog-status { margin: 4px 0 12px; }

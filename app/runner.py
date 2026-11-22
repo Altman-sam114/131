@@ -475,12 +475,11 @@ class TaskManager:
         if process.poll() is not None:
             return
         if platform.system().lower() == "windows":
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
+            result = subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True,
+                                    check=False, timeout=10)
+            if result.returncode and process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
             return
         try:
             os.killpg(process.pid, signal.SIGTERM)
@@ -760,8 +759,8 @@ class TaskManager:
         return f"{operation} {goal}\n\n本轮要求：\n{task.prompt}"
 
     @staticmethod
-    def recovery_prompt(task: Task) -> str:
-        if not resumable_session(task) and is_codex_argv(command_argv(str(task.metadata.get("command") or ""), windows=False)):
+    def recovery_prompt(task: Task, *, windows: bool = False) -> str:
+        if not resumable_session(task) and is_codex_argv(command_argv(str(task.metadata.get("command") or ""), windows=windows)):
             reason = str((task.metadata.get('runtime') or {}).get('retry_reason') or '')
             return TaskManager.execution_prompt(task) + (f"\n\n上一轮执行未能续接；请核对工作区现场后继续。原因：{reason}" if reason else '')
         goal = str(task.metadata.get('goal') or '').strip()
@@ -856,10 +855,10 @@ class TaskManager:
         if restarting:
             resumed_command = recovery_command(command, resumable_session(task) or None, windows=True)
             command = windows_command_line(resumed_command) if resumed_command != command else command
-            stdin_text = self.recovery_prompt(task)
+            stdin_text = self.recovery_prompt(task, windows=True)
         self._save_execution_context(task, command_argv(command, windows=True), cwd=cwd or "", env=env)
         process = subprocess.Popen(
-            windows_process_argv(command),
+            windows_process_argv(command, env=env),
             shell=False,
             text=True,
             encoding="utf-8",
@@ -895,13 +894,18 @@ class TaskManager:
 
     def _watch_local_win(self, task_id: str) -> None:
         process = self._processes[task_id]
-        output: queue.Queue[str | None] = queue.Queue()
+        output: queue.Queue[str | OSError | None] = queue.Queue()
 
         def read_output() -> None:
-            if process.stdout:
-                for line in iter_pipe_output(process.stdout, task_id, process.pid, encoding=os.environ.get("CODEX_WINDOWS_OUTPUT_ENCODING", "utf-8") if self.settings.mode == "local-win" else "utf-8"):
-                    output.put(line.rstrip())
-            output.put(None)
+            try:
+                if process.stdout:
+                    encoding = os.environ.get("CODEX_WINDOWS_OUTPUT_ENCODING", "utf-8")
+                    for line in iter_pipe_output(process.stdout, task_id, process.pid, encoding=encoding):
+                        output.put(line.rstrip())
+            except OSError as exc:
+                output.put(exc)
+            finally:
+                output.put(None)
 
         threading.Thread(target=read_output, daemon=True).start()
         last_error = ""
@@ -910,6 +914,7 @@ class TaskManager:
         stale_goal = False
         completion_detected = False
         stream_ended = False
+        exit_seen_at = None
         stop = self._stops[task_id]
         while not stream_ended:
             if stop.is_set():
@@ -918,10 +923,16 @@ class TaskManager:
                 text = output.get(timeout=max(0.05, min(1.0, self.settings.session_health_interval_seconds)))
             except queue.Empty:
                 if process.poll() is not None:
-                    stream_ended = True
+                    # The process may have exited just before its last output
+                    # reaches the queue. Allow time to drain the pipe.
+                    exit_seen_at = exit_seen_at or time.monotonic()
+                    stream_ended = time.monotonic() - exit_seen_at > 2
                 continue
             if text is None:
                 stream_ended = True
+                continue
+            if isinstance(text, OSError):
+                self.store.add_log_event(task_id, f"CLI output pipe: {text}", level="warning", event_type="warning")
                 continue
             task = self.store.get_task(task_id)
             self._add_cli_output(task, text)
@@ -974,7 +985,8 @@ class TaskManager:
                 self._mark_goal_continuation(task_id, "local-win goal turn completed; scheduling resume", exit_code=0)
                 return
             final = self._execution_final(task, exit_code)
-            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=recoverable_reason, last_error_message=last_error or None)
+            runtime_error = (task.metadata.get('runtime') or {}).get('execution_error') or {}
+            self.store.patch_task(task_id, metadata=runtime_patch(exit_code=exit_code, finished_at=time.time(), completion_detected=(final == TaskStatus.SUCCEEDED.value)), last_http_status=http_status, last_error_code=recoverable_reason, last_error_message=last_error or runtime_error.get('message'))
             self.store.transition_task(task_id, final, message=f"local-win cli exited with code {exit_code}")
 
     def _save_execution_context(self, task: Task, argv: list[str], *, cwd: str = "", env: dict | None = None) -> dict:

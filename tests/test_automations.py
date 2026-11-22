@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 from app.automations import AutomationStore, next_occurrence, normalize
 from app.config import Settings
@@ -69,6 +70,59 @@ class AutomationTests(unittest.TestCase):
             self.store.save('admin', {**self.base, 'end_at': self.base['start_at'] - 1})
         spec = normalize({**self.base, 'kind': 'interval', 'interval_hours': 5})
         self.assertEqual(next_occurrence(spec, spec['start_at']), spec['start_at'] + 18000)
+
+    def test_interval_runs_only_for_the_requested_number_of_slots(self):
+        plan = self.store.save('admin', {**self.base, 'kind': 'interval', 'interval_hours': 1/60, 'max_runs': 2})
+        first = plan['start_at']
+        self.assertEqual([e['at'] for e in self.store.calendar('admin', first - 1, first + 3600)], [first, first + 60])
+        dispatched = []
+
+        def dispatch(_plan, run):
+            dispatched.append(run['scheduled_at'])
+            self.store.finish(run['id'], 'submitted')
+
+        for at in (first, first + 60, first + 120):
+            self.store.tick(dispatch, at)
+        self.assertEqual(dispatched, [first, first + 60])
+        self.assertIsNone(self.store.get('admin', plan['id'])['next_at'])
+        for invalid in (0, 2.5, True, 1001):
+            with self.assertRaises(ValueError):
+                self.store.save('admin', {**self.base, 'kind': 'interval', 'max_runs': invalid})
+
+    def test_unlimited_legacy_interval_is_migrated_from_its_next_slot(self):
+        plan = self.store.save('admin', {**self.base, 'kind': 'interval', 'interval_hours': 1})
+        at = plan['start_at'] + 7200
+        with self.store.connect() as db:
+            db.execute("UPDATE automations SET next_at=?, spec=json_remove(spec,'$.max_runs') WHERE id=?", (at, plan['id']))
+        reopened = AutomationStore(self.store.path)
+        self.assertEqual([event['at'] for event in reopened.calendar('admin', at - 1, at + 12000)], [at, at + 3600, at + 7200])
+
+    def test_restart_holds_overdue_future_and_expired_plans_until_decision(self):
+        now = time.time()
+        with patch('app.automations.time.time', return_value=now - 7200):
+            old = self.store.save('admin', {**self.base, 'start_at': now - 3600})
+            expired = self.store.save('admin', {**self.base, 'start_at': now - 1800, 'end_at': now - 1500})
+        future = self.store.save('admin', self.base)
+        restarted = AutomationStore(self.store.path)
+        restarted.hold_existing()
+        recovery = restarted.recovery('admin')
+        self.assertEqual({s['id'] for s in recovery['plans']}, {old['id'], expired['id'], future['id']})
+        self.assertEqual(restarted.recovery('other')['plans'], [])
+        dispatched = []
+        dispatch = lambda spec, run: (dispatched.append(spec['id']), restarted.finish(run['id'], 'submitted'))
+        restarted.tick(dispatch, now)
+        self.assertEqual(dispatched, [])
+        self.assertEqual(restarted.runs('admin'), [])
+        self.assertEqual(restarted.calendar('admin', now, now + 7200), [])
+        with self.assertRaisesRegex(ValueError, '先确认'):
+            restarted.manual('admin', future['id'], dispatch)
+        self.assertEqual(restarted.confirm_recovery('admin', recovery['id'], 'continue', restarted.cancel), {'continued': 3})
+        restarted.tick(dispatch, now)
+        self.assertEqual(dispatched, [old['id']])
+        self.assertEqual(restarted.get('admin', future['id'])['next_at'], future['start_at'])
+        self.assertEqual(next(r for r in restarted.runs('admin') if r['automation_id'] == expired['id'])['state'], 'skipped')
+        self.assertEqual(restarted.confirm_recovery('admin', recovery['id'], 'cancel', restarted.cancel), set())
+        self.assertEqual(len(restarted.list('admin')), 3)
 
 
 class AutomationHTTPTests(unittest.TestCase):
@@ -136,6 +190,59 @@ class AutomationHTTPTests(unittest.TestCase):
         status, data = self.api('/api/automations/batch', {'items': [self.payload()]*12})
         self.assertEqual(status, 200, data)
         self.assertEqual(len(data['automations']), 12)
+
+    def test_cancel_restart_plans_leaves_new_plans_and_bulk_cancel_stops_runs(self):
+        control = self.server.control
+        self.api('/api/automations', method='DELETE')
+        old = self.api('/api/automations', self.payload())[1]['automation']
+        control.automations.hold_existing()
+        new = self.api('/api/automations', {**self.payload(), 'title': 'New active task'})[1]['automation']
+        recovery = self.api('/api/automations/recovery')[1]
+        self.assertEqual([p['id'] for p in recovery['plans']], [old['id']])
+        self.assertEqual(self.api('/api/automations/recovery', {'id': recovery['id'], 'decision': 'cancel'}), (200, {'canceled': 1, 'stopped': 0}))
+        self.assertEqual([p['id'] for p in self.api('/api/automations')[1]['automations']], [new['id']])
+        self.assertEqual(self.api('/api/automations/' + new['id'] + '/run', {})[0], 200)
+        self.assertEqual(self.api('/api/automations', method='DELETE'), (200, {'canceled': 1, 'stopped': 1}))
+        state = self.api('/api/automations')[1]
+        self.assertEqual(state['automations'], [])
+        self.assertEqual(state['runs'][0]['status'], 'canceled')
+
+    def test_interrupted_run_is_restored_once_only_after_confirmation(self):
+        control = self.server.control
+        self.api('/api/automations', method='DELETE')
+        plan = self.api('/api/automations', self.payload())[1]['automation']
+        self.assertEqual(self.api(f"/api/automations/{plan['id']}/run", {})[0], 200)
+        original = self.api('/api/automations')[1]['runs'][0]
+        control._interrupt_automations('automation_service_stopped')
+        control._interrupt_automations('automation_service_restarted')
+        control.automations.hold_existing()
+        control.automations.tick(control._dispatch_automation)
+        state = self.api('/api/automations')[1]
+        self.assertEqual([r['status'] for r in state['runs'] if r['automation_id'] == plan['id']], ['claimed', 'interrupted'])
+        self.assertTrue(state['recovery']['plans'][0]['interrupted'])
+        self.assertEqual(self.api('/api/automations/recovery', {'id': state['recovery']['id'], 'decision': 'continue'}), (200, {'continued': 1}))
+        control.automations.tick(control._dispatch_automation)
+        control.automations.tick(control._dispatch_automation)
+        attempts = self.api('/api/automations')[1]['runs']
+        self.assertEqual(len(attempts), len(state['runs']))
+        self.assertEqual(attempts[0]['trigger'], 'recovery')
+        self.assertNotEqual(attempts[0]['task_id'], original['task_id'])
+        self.api('/api/automations', method='DELETE')
+
+    def test_same_project_waits_instead_of_skipping_one_time_tasks(self):
+        control = self.server.control
+        self.api('/api/automations', method='DELETE')
+        first, second = [self.api('/api/automations', self.payload())[1]['automation'] for _ in range(2)]
+        for plan in (first, second):
+            self.assertEqual(self.api(f"/api/automations/{plan['id']}/run", {})[0], 200)
+        waiting, running = self.api('/api/automations')[1]['runs'][:2]
+        self.assertEqual(waiting['status'], 'claimed')
+        self.assertIn('等待同项目', waiting['message'])
+        control.manager.stop_task(running['task_id'])
+        control._automation_retry_at.clear()
+        control.automations.tick(control._dispatch_automation)
+        self.assertEqual(self.api('/api/automations')[1]['runs'][0]['status'], 'running')
+        self.assertEqual(self.api(f"/api/automations/{second['id']}", method='DELETE')[1]['stopped'], 1)
 
 
 if __name__ == '__main__':

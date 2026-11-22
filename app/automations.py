@@ -14,6 +14,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ACTIVE = {'pending', 'queued', 'running', 'waiting_recovery'}
+DEFAULT_INTERVAL_RUNS = 3
 
 
 def number(value, label, minimum=0, maximum=4102444800):
@@ -40,7 +41,7 @@ def normalize(data, current=None):
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._:/-]*', result['model']):
         raise ValueError('模型名称格式无效')
     result['reasoning_effort'] = merged.get('reasoning_effort', 'high')
-    if result['reasoning_effort'] not in {'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}:
+    if result['reasoning_effort'] not in {'', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}:
         raise ValueError('请选择支持的思考强度')
     for key, default in [('enabled', True), ('avoid_overlap', True)]:
         result[key] = merged.get(key, default)
@@ -65,6 +66,15 @@ def normalize(data, current=None):
     if result['end_at'] and result['end_at'] <= result['start_at']:
         raise ValueError('结束时间必须晚于首次启动时间')
     result['interval_hours'] = number(merged.get('interval_hours', 5), '间隔小时', 1 / 60, 8760)
+    result['max_runs'] = 0
+    if result['kind'] == 'interval':
+        count = data.get('max_runs', merged.get('max_runs') or DEFAULT_INTERVAL_RUNS)
+        if isinstance(count, bool):
+            raise ValueError('执行次数必须是整数')
+        count = number(count, '执行次数', 1, 1000)
+        if not count.is_integer():
+            raise ValueError('执行次数必须是整数')
+        result['max_runs'] = int(count)
     result['run_for_seconds'] = number(merged.get('run_for_seconds', 0), '运行时长', 0, 604800)
     days = merged.get('weekdays', [0, 1, 2, 3, 4])
     if not isinstance(days, list) or any(type(d) is not int or not 0 <= d <= 6 for d in days):
@@ -82,7 +92,12 @@ def next_occurrence(spec, after):
         value = anchor if anchor > after else None
     elif kind == 'interval':
         period = spec['interval_hours'] * 3600
-        value = anchor + max(0, math.floor((after - anchor) / period) + 1) * period
+        index = max(0, math.floor((after - anchor) / period) + 1)
+        # Compare the generated timestamp as well, since fractional-hour
+        # intervals can round back to the cursor.
+        if anchor + index * period <= after:
+            index += 1
+        value = anchor + index * period if index < spec['max_runs'] else None
     else:
         tz = ZoneInfo(spec['timezone'])
         start = datetime.fromtimestamp(anchor, tz)
@@ -107,6 +122,8 @@ class AutomationStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._held = set()
+        self._recovery_id = uuid4().hex
         with self.connect() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS automations (
@@ -123,6 +140,13 @@ class AutomationStore:
                 CREATE INDEX IF NOT EXISTS automation_runs_recent
                     ON automation_runs(automation_id, created_at DESC);
             ''')
+            for row in db.execute('SELECT id,spec,next_at FROM automations WHERE archived=0').fetchall():
+                spec = json.loads(row['spec'])
+                if spec['kind'] == 'interval' and not spec.get('max_runs'):
+                    spec['max_runs'] = DEFAULT_INTERVAL_RUNS
+                    if row['next_at'] is not None:
+                        spec['start_at'] = row['next_at']
+                    db.execute('UPDATE automations SET spec=? WHERE id=?', (json.dumps(spec, ensure_ascii=False), row['id']))
 
     @contextmanager
     def connect(self):
@@ -136,7 +160,7 @@ class AutomationStore:
 
     @staticmethod
     def unpack(row):
-        return {**json.loads(row['spec']), **{k: row[k] for k in ('id', 'owner', 'next_at', 'created_at', 'updated_at', 'archived')}}
+        return {'max_runs': 0, **json.loads(row['spec']), **{k: row[k] for k in ('id', 'owner', 'next_at', 'created_at', 'updated_at', 'archived')}}
 
     def get(self, owner, ident):
         with self.connect() as db:
@@ -156,7 +180,7 @@ class AutomationStore:
             if current and expected_updated_at is not None and number(expected_updated_at, '计划版本') != current['updated_at']:
                 raise ValueError('此计划已在其他窗口修改，请关闭编辑器并刷新后重试')
             spec = normalize(data, current)
-            timing = ('kind', 'start_at', 'end_at', 'interval_hours', 'weekdays', 'timezone')
+            timing = ('kind', 'start_at', 'end_at', 'interval_hours', 'max_runs', 'weekdays', 'timezone')
             changed = not current or any(spec[k] != current[k] for k in timing)
             if changed and spec['kind'] == 'once' and spec['start_at'] <= now:
                 raise ValueError('单次任务请选择未来时间')
@@ -175,13 +199,69 @@ class AutomationStore:
                 (ident, owner, json.dumps(spec, ensure_ascii=False), next_at, current['created_at'] if current else now, now))
             if current:
                 db.execute("UPDATE automation_runs SET state='skipped',message='计划已修改或暂停' WHERE automation_id=? AND state='claimed'", (ident,))
+            if not spec['enabled']:
+                db.commit()
+                self._held.discard(ident)
         return self.get(owner, ident)
 
-    def archive(self, owner, ident):
+    def cancel(self, owner, ids=None):
         with self.lock, self.connect() as db:
-            self.get(owner, ident)
-            db.execute('UPDATE automations SET archived=1,next_at=NULL,updated_at=? WHERE id=?', (time.time(), ident))
-            db.execute("UPDATE automation_runs SET state='skipped',message='计划已归档' WHERE automation_id=? AND state='claimed'", (ident,))
+            owned = {row['id'] for row in db.execute('SELECT id FROM automations WHERE owner=? AND archived=0', (owner,))}
+            selected = owned if ids is None else owned.intersection(ids)
+            db.executemany('UPDATE automations SET archived=1,next_at=NULL,updated_at=? WHERE id=?',
+                           [(time.time(), ident) for ident in selected])
+            db.executemany("UPDATE automation_runs SET state='canceled',message='计划已取消' WHERE automation_id=? AND state='claimed'",
+                           [(ident,) for ident in selected])
+            db.commit()
+            self._held.difference_update(selected)
+        return selected
+
+    def interrupt(self, task, now):
+        """Keep a separate attempt so prior output remains in the run history."""
+        metadata = task['metadata']
+        with self.lock, self.connect() as db:
+            run = db.execute('''SELECT r.*,a.archived FROM automation_runs r JOIN automations a ON a.id=r.automation_id
+                WHERE r.id=?''', (metadata.get('automation_run_id'),)).fetchone()
+            if not run or run['state'] not in {'claimed', 'submitted'}:
+                return
+            db.execute("UPDATE automation_runs SET state='submitted',task_id=? WHERE id=?", (task['id'], run['id']))
+            if not run['archived']:
+                db.execute('INSERT OR IGNORE INTO automation_runs VALUES(?,?,?,?,?,?,?,?)',
+                           ('recovery-' + task['id'], run['automation_id'], run['scheduled_at'], now,
+                            'recovery', 'claimed', task['id'], '上次运行中断，等待续跑'))
+
+    def hold_existing(self):
+        with self.lock, self.connect() as db:
+            claimed = {r['automation_id'] for r in db.execute("SELECT DISTINCT automation_id FROM automation_runs WHERE state='claimed'")}
+            self._held = {s['id'] for s in map(self.unpack, db.execute('SELECT * FROM automations WHERE archived=0'))
+                          if (s['enabled'] and s['next_at'] is not None) or s['id'] in claimed}
+
+    def recovery(self, owner):
+        with self.lock, self.connect() as db:
+            waiting = {r['automation_id']: r for r in db.execute('''SELECT automation_id, MIN(scheduled_at) AS at,
+                COUNT(*) AS count, MAX(trigger='recovery') AS interrupted FROM automation_runs
+                WHERE state='claimed' GROUP BY automation_id''')}
+            plans = []
+            for spec in map(self.unpack, db.execute('SELECT * FROM automations WHERE owner=? AND archived=0 ORDER BY next_at', (owner,))):
+                if spec['id'] not in self._held:
+                    continue
+                run = waiting.get(spec['id'])
+                summary = {key: spec[key] for key in ('id', 'title', 'project_dir', 'next_at', 'end_at', 'missed_policy')}
+                plans.append({**summary, 'waiting_at': run['at'] if run else None,
+                              'waiting_runs': run['count'] if run else 0, 'interrupted': bool(run and run['interrupted'])})
+            return {'id': self._recovery_id, 'plans': plans}
+
+    def confirm_recovery(self, owner, recovery_id, decision, cancel):
+        with self.lock:
+            if recovery_id != self._recovery_id:
+                raise ValueError('服务已重新启动，请刷新后确认')
+            ids = {plan['id'] for plan in self.recovery(owner)['plans']}
+            if decision == 'cancel':
+                return cancel(owner, ids)
+            if decision != 'continue':
+                raise ValueError('请选择继续或取消计划')
+            self._held.difference_update(ids)
+            return {'continued': len(ids)}
 
     def create_batch(self, owner, items):
         now = time.time()
@@ -209,6 +289,8 @@ class AutomationStore:
     def manual(self, owner, ident, dispatch):
         with self.lock:
             spec = self.get(owner, ident)
+            if ident in self._held:
+                raise ValueError('请先确认是否继续上次的计划')
             run = {'id': uuid4().hex, 'automation_id': ident, 'scheduled_at': time.time(), 'created_at': time.time(), 'trigger': 'manual', 'state': 'claimed'}
             with self.connect() as db:
                 db.execute('INSERT INTO automation_runs VALUES(?,?,?,?,?,?,?,?)',
@@ -224,22 +306,24 @@ class AutomationStore:
                 due = db.execute('SELECT * FROM automations WHERE archived=0 AND next_at<=?', (now,)).fetchall()
                 for row in due:
                     spec = self.unpack(row)
-                    if not spec['enabled']:
+                    if not spec['enabled'] or spec['id'] in self._held:
                         continue
                     when = row['next_at']
                     future = next_occurrence(spec, now)
                     missed = now - when > 300
                     state = 'skipped' if missed and spec['missed_policy'] == 'skip' else 'claimed'
-                    message = '服务恢复：跳过已错过的执行' if state == 'skipped' else ('服务恢复：合并错过的触发，仅补跑一次' if missed else '')
+                    message = '已跳过错过的时段' if state == 'skipped' else ('补跑一次' if missed else '')
                     if spec.get('end_at') and now > spec['end_at']:
                         state, message = 'skipped', '计划已到结束时间'
                     db.execute('INSERT OR IGNORE INTO automation_runs VALUES(?,?,?,?,?,?,?,?)',
                         (uuid4().hex, spec['id'], when, now, 'schedule', state, None, message))
                     db.execute('UPDATE automations SET next_at=? WHERE id=?', (future, spec['id']))
-                claimed = db.execute("SELECT r.*,a.owner FROM automation_runs r JOIN automations a ON a.id=r.automation_id WHERE r.state='claimed' AND a.archived=0 ORDER BY r.scheduled_at LIMIT 20").fetchall()
+                claimed = db.execute("SELECT r.*,a.owner FROM automation_runs r JOIN automations a ON a.id=r.automation_id WHERE r.state='claimed' AND a.archived=0 ORDER BY r.scheduled_at,r.created_at").fetchall()
             for row in claimed:
+                if row['automation_id'] in self._held:
+                    continue
                 spec = self.get(row['owner'], row['automation_id'])
-                if not spec['enabled'] and row['trigger'] != 'manual':
+                if not spec['enabled'] and row['trigger'] == 'schedule':
                     self.finish(row['id'], 'skipped', message='计划已暂停')
                     continue
                 dispatch(spec, dict(row))
@@ -248,7 +332,9 @@ class AutomationStore:
         if end <= start or end - start > 93 * 86400:
             raise ValueError('日历查询范围必须为 1–93 天')
         events = []
-        for spec in self.list(owner):
+        with self.lock:
+            specs = [spec for spec in self.list(owner) if spec['id'] not in self._held]
+        for spec in specs:
             if not spec['enabled'] or not spec['next_at']:
                 continue
             at = next_occurrence(spec, max(start - .001, spec['next_at'] - .001))

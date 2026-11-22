@@ -62,6 +62,9 @@ def main() -> int:
     args.port = next_available_port(args.host, requested_port)
 
     env = os.environ.copy()
+    if sys.platform == "darwin" and not shutil.which("codex"):
+        extra_paths = ("/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin"))
+        env["PATH"] = os.pathsep.join((env.get("PATH", os.defpath), *extra_paths))
     env.update({
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
@@ -93,7 +96,13 @@ def main() -> int:
         popen_kwargs["start_new_session"] = True
     child = subprocess.Popen(command, **popen_kwargs)
 
+    stopping = False
+
     def stop(_signum, _frame):
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
         if child.poll() is None:
             if os.name != "nt":
                 try:
@@ -101,18 +110,22 @@ def main() -> int:
                 except ProcessLookupError:
                     pass
             else:
-                child.send_signal(signal.SIGINT)
+                try:
+                    child.send_signal(signal.CTRL_BREAK_EVENT)
+                except OSError:
+                    child.terminate()
 
-    signal.signal(signal.SIGINT, stop)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, stop)
+    for name in ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            signal.signal(signum, stop)
     if not args.no_browser:
-        webbrowser.open(f"http://{args.host}:{args.port}/#tasks")
-    try:
-        return child.wait()
-    except KeyboardInterrupt:
-        stop(signal.SIGINT, None)
-        return child.wait()
+        webbrowser.open(f"http://{args.host}:{args.port}/#automations")
+    while True:
+        try:
+            return child.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            continue
 
 
 if __name__ == "__main__":

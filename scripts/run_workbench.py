@@ -29,7 +29,7 @@ settings_file = data/'settings.json'
 if not settings_file.exists():
     settings_file.write_text(json.dumps({'local_docker_mode':False,'throughput_scheduler_enabled':False,'api_key_monitor_enabled':False,'use_external_codex_config':False,'auto_recover_enabled':True}, ensure_ascii=False), encoding='utf-8')
 from app.config import Settings
-from app.server import create_server
+from app.server import create_server, serve
 server = create_server(Settings())
 server.control.platform_db.save_project('admin', str(root), root.name)
 print(f'Native CLI workbench: http://127.0.0.1:{args.port} (state: {data})', flush=True)
@@ -39,9 +39,7 @@ try:
     if args.keep_awake:
         awake_process = subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
         print('Keep awake enabled while this service runs. Closing the browser does not stop schedules.', flush=True)
-    server.serve_forever()
-except KeyboardInterrupt:
-    pass
+    serve(server)
 finally:
     if awake_process and awake_process.poll() is None:
         awake_process.terminate()
@@ -50,8 +48,3 @@ finally:
         except subprocess.TimeoutExpired:
             awake_process.kill()
             awake_process.wait()
-    server.control._scheduler_stop.set()
-    server.control._throughput_stop.set()
-    server.control.manager._session_health_stop.set()
-    server.control.store.flush()
-    server.server_close()

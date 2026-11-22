@@ -31,7 +31,7 @@ for line in sys.stdin:
     request = json.loads(line)
     record({"event": "rpc", **request})
     method, request_id = request.get("method"), request.get("id")
-    if method not in {"initialize", "initialized", "model/list"}:
+    if method not in {"initialize", "initialized", "model/list", "config/read"}:
         raise RuntimeError("Only read-only catalog RPCs are allowed in this fixture")
     if method == "initialize":
         if fixture.get("mode") == "timeout":
@@ -46,6 +46,8 @@ for line in sys.stdin:
         send({"id": request_id, "result": {"userAgent": "fake-catalog-cli/1"}})
     elif method == "initialized":
         initialized = True
+    elif method == "config/read":
+        send({"id": request_id, "result": {"config": fixture.get("config", {})}})
     elif method == "model/list":
         if not initialized:
             raise RuntimeError("model/list was sent before initialized")

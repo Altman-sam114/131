@@ -2518,3 +2518,14 @@ dialog header h2 {
 }
 #session-handle #terminal-status { margin-top:6px; font-size:10px; color:var(--green); background:var(--green-soft); padding:3px 8px; }
 #session-handle #terminal-status[data-status="failed"], #session-handle #terminal-status[data-status="waiting_recovery"] { color:var(--amber); background:var(--amber-soft); }
+
+.catalog-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: .8rem;
+}
+.catalog-status button { font-size: inherit; min-height: 32px; }

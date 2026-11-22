@@ -73,11 +73,15 @@ module.exports = async function automationUI(tab) {
   await page.locator('[data-auto-calendar="month"]').click();
   await page.locator('#auto-calendar.month').waitFor({state:'visible'});
   assert.equal(await page.locator('#auto-calendar .auto-day').count(), 42);
+  await page.locator('#auto-calendar .auto-more-events').first().click();
+  await page.locator('#auto-day-dialog').waitFor({state:'visible'});
+  assert.equal(await page.locator('#auto-day-list .auto-agenda-item').count(), 4);
+  await page.locator('[data-auto-close="auto-day-dialog"]').click();
   await page.locator('[data-auto-calendar="list"]').click();
   await page.locator('#auto-calendar.list').waitFor({state:'visible'});
   assert.equal(await page.locator('#auto-calendar .auto-day').count(), 7);
   await page.locator('[data-auto-calendar="week"]').click();
   await page.locator('#auto-calendar.week').waitFor({state:'visible'});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth), true);
-  return {passed: true, title, checks: 'create, automatic title, pause, single/batch drafts, reschedule, add/remove/copy/reorder, night preset, batch save, three calendar views, overflow'};
+  return {passed: true, title, checks: 'create, automatic title, pause, single/batch drafts, reschedule, add/remove/copy/reorder, night preset, batch save, three calendar views, full day list, overflow'};
 };

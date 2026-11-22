@@ -4,12 +4,14 @@ No installed Codex binary is executed, including discovery/version metadata.
 """
 
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import patch
 
@@ -99,6 +101,59 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(len(all_models["models"]), 3)
         self.assertTrue(all_models["models"][2]["hidden"])
         self.assertEqual(len([row for row in self.captured() if row["event"] == "process"]), 1)
+
+    def test_active_gateway_list_and_switch_follow_effective_codex_config(self):
+        requests = []
+
+        class Gateway(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get('Authorization')))
+                if self.path == '/unavailable/v1/models':
+                    self.send_response(302)
+                    self.send_header('Location', '/unexpected')
+                    self.end_headers()
+                    return
+                models = [{'id': 'route/claude-sonnet'}, {'id': 'route/gemini-flash'}]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({'data': models}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as gateway:
+            thread = Thread(target=gateway.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{gateway.server_port}'
+                config_file = self.home / 'config.toml'
+                config_file.write_text('model_provider = "custom"\n')
+                context = replace(self.context, env={**self.context.env, 'FIXTURE_GATEWAY_KEY': 'fixture-secret'})
+                self.write_fixture(pages=[example_models()], config={
+                    'model': 'route/gemini-flash', 'model_provider': 'custom',
+                    'model_providers': {'custom': {'base_url': base + '/v1', 'env_key': 'FIXTURE_GATEWAY_KEY'}},
+                })
+                service = CatalogService(discoverer=self.client.discover)
+                result = service.get(context)
+                self.assertEqual(result['semantics'], 'provider_catalog')
+                self.assertEqual(result['default_model'], 'gemini-display')
+                self.assertEqual([m['model'] for m in result['models']], ['route/claude-sonnet', 'route/gemini-flash'])
+                self.assertEqual(result['models'][1]['efforts'], ['route-specific'])
+                self.assertNotIn('fixture-secret', json.dumps(result))
+
+                config_file.write_text('model_provider = "next"\n')
+                self.write_fixture(pages=[example_models()], config={
+                    'model': 'new/route', 'model_provider': 'next',
+                    'model_providers': {'next': {'base_url': base + '/unavailable/v1'}},
+                })
+                switched = service.get(context)
+                self.assertNotEqual(switched['context_key'], result['context_key'])
+                self.assertEqual(switched['default_model'], 'new/route')
+                self.assertEqual(switched['warning'], 'provider_catalog_unavailable')
+                self.assertEqual(requests, [('/v1/models', 'Bearer fixture-secret'), ('/unavailable/v1/models', None)])
+            finally:
+                gateway.shutdown()
+                thread.join()
 
     def test_process_inherits_the_same_private_context_and_working_directory(self):
         context = replace(self.context, profile="routed", overrides=("provider=fixture",))

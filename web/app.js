@@ -295,9 +295,9 @@ async function loadConfig() {
   $('#cluster-meta').textContent = `${cfg.mode === 'simulator' ? '模拟环境 · 数据不代表真实上游负载' : cfg.mode} · ${cfg.namespace}`;
   $('#workspace-mode').textContent = cfg.mode === 'simulator' ? '模拟环境' : cfg.mode.toUpperCase();
   $('#command-input').value = state.settings.default_command || cfg.default_command;
-  $('#task-model').value = state.settings.default_model || 'gpt-5.6-luna';
+  window.CodexCatalog.setValue('task-model', state.settings.default_model);
   $('#task-custom-model').closest('label').hidden = $('#task-model').value !== 'custom';
-  $('#task-reasoning').value = state.settings.default_reasoning_effort || 'high';
+  window.CodexCatalog.tune('task-model', 'task-reasoning', true, state.settings.default_reasoning_effort);
   $('#task-fast-mode').checked = Boolean(state.settings.default_fast_mode);
   $('#task-auto-create').checked = Boolean(state.settings.auto_create_project_dir ?? true);
   $('#node-provision-mode').value = cfg.node_provision_mode || 'disabled';
@@ -311,8 +311,8 @@ async function loadConfig() {
 
 function fillSettings(cfg, settings) {
   $('#settings-default-command').value = settings.default_command || cfg.default_command;
-  $('#settings-default-model').value = settings.default_model || 'gpt-5.6-luna';
-  $('#settings-default-reasoning').value = settings.default_reasoning_effort || 'high';
+  window.CodexCatalog.setValue('settings-default-model', settings.default_model);
+  window.CodexCatalog.tune('settings-default-model', 'settings-default-reasoning', true, settings.default_reasoning_effort);
   $('#settings-default-fast').checked = Boolean(settings.default_fast_mode);
   $('#settings-project-root').value = settings.default_project_root || cfg.workspace_root || '';
   $('#settings-user-root').value = settings.user_workspace_root || '';
@@ -325,7 +325,7 @@ function fillSettings(cfg, settings) {
   $('#settings-codex-mount').value = settings.codex_mount_path || '/root/.codex';
   $('#settings-api-monitor').checked = Boolean(settings.api_key_monitor_enabled ?? true);
   $('#settings-api-interval').value = settings.api_probe_interval || '5m';
-  $('#settings-api-model').value = settings.api_probe_model || 'gpt-5.6-luna';
+  window.CodexCatalog.setValue('settings-api-model', settings.api_probe_model);
   $('#settings-mac-mode-row').hidden = cfg.mode !== 'local-mac';
   $('#settings-mac-mode').value = settings.local_mac_execution_mode || (settings.recovery_beast_mode ? 'beast' : 'normal');
   $('#settings-auto-recover').checked = Boolean(settings.auto_recover_enabled ?? true);

@@ -15,6 +15,7 @@ import getpass
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -26,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .platform_compat import project_identity, project_label
+from .platform_compat import attach_windows_shutdown_job, join_command, project_identity, project_label
 from .config import Settings, load_settings
 from .database import PlatformDatabase
 from .codex_history import CodexHistory
@@ -35,9 +36,9 @@ from .automations import AutomationStore, normalize as normalize_automation, num
 from .kubernetes import recovery_command
 from .mac_worker import MacWorkerError
 from .models import TaskNotFound
-from .runner import TaskManager, local_mac_codex_command, windows_command_line
+from .runner import TaskManager, local_mac_codex_command, mapped_model, windows_command_line
 from .state import TaskStore
-from .orchestration_api import initialize as initialize_workflow, handle as workflow_api, catalog_snapshot
+from .orchestration_api import initialize as initialize_workflow, handle as workflow_api, catalog_context, catalog_snapshot
 from .orchestration.models import WorkflowError
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -141,7 +142,6 @@ class ControlPlane:
         self.settings = settings or load_settings()
         self.store = TaskStore(self.settings.tasks_file)
         self.manager = TaskManager(self.settings, self.store)
-        self.manager.start_existing_watchers()
         self.ui_settings = load_ui_settings(self.settings)
         self.manager._throughput_sched.set_max_concurrent(int(self.ui_settings["throughput_max_concurrent"]))
         self.local_folder_grants: set[Path] = set()
@@ -152,10 +152,13 @@ class ControlPlane:
         self.platform_db = PlatformDatabase(self.settings.settings_file.parent / "platform.db")
         self.codex_history = CodexHistory(self.platform_db, os.environ.get("CODEX_HISTORY_HOME", str(Path.home() / ".codex")))
         self.storage = StorageManager()
-        self.automations = AutomationStore(self.settings.settings_file.parent / 'automations.db')
         self._automation_retry_at = {}
         self._automation_tick_at = 0.0
         initialize_workflow(self)
+        self.automations = AutomationStore(self.settings.settings_file.parent / 'automations.db')
+        self._interrupt_automations('automation_service_restarted')
+        self.automations.hold_existing()
+        self.manager.start_existing_watchers()
         self.platform_db.seed_users(self.ui_settings.get("users") if isinstance(self.ui_settings.get("users"), list) else DEFAULT_UI_SETTINGS["users"])
         self.platform_db.seed_groups(DEFAULT_GROUPS)
         self.platform_db.seed_alert_rules(DEFAULT_ALERT_RULES)
@@ -195,7 +198,26 @@ class ControlPlane:
         self._throughput_stop = threading.Event()
         self._start_throughput_scheduler()
         self._start_recovery_scheduler()
-        threading.Thread(target=self._schedule_loop, daemon=True).start()
+        self._schedule_thread = threading.Thread(target=self._schedule_loop, daemon=True)
+        self._schedule_thread.start()
+
+    def close(self):
+        self._scheduler_stop.set()
+        self._throughput_stop.set()
+        self.manager._session_health_stop.set()
+        self._schedule_thread.join()
+        try:
+            self._interrupt_automations('automation_service_stopped')
+            self.store.flush()
+        finally:
+            self.workflow.close()
+
+    def _interrupt_automations(self, reason):
+        with self.automations.lock, self.manager._admission_lock:
+            for task in self.store.project_tasks():
+                if task['status'] in AUTOMATION_ACTIVE and task['metadata'].get('automation_id'):
+                    self.automations.interrupt(task, time.time())
+                    self.manager.stop_task(task['id'], reason=reason)
 
     def _schedule_loop(self):
         while not self._scheduler_stop.wait(1):
@@ -236,7 +258,7 @@ class ControlPlane:
                     if (metadata.get('runtime') or {}).get('schedule_wait') != str(exc):
                         self.store.patch_task(item['id'], metadata={'runtime': {'schedule_wait': str(exc)}})
         self.automations.tick(self._dispatch_automation, now)
-        self._automation_tick_at = now
+        self._automation_tick_at = time.time()
 
     def _cancel_unstarted_automation(self, ident):
         with self.manager._admission_lock:
@@ -244,13 +266,28 @@ class ControlPlane:
                 if task['status'] == 'pending' and task.get('metadata', {}).get('automation_id') == ident:
                     self.manager.stop_task(task['id'], reason='automation_edited')
 
+    def _cancel_automations(self, owner, ids=None):
+        with self.automations.lock, self.manager._admission_lock:
+            selected = {plan['id'] for plan in self.automations.list(owner)}
+            if ids is not None:
+                selected.intersection_update(ids)
+            stopped = 0
+            for task in self.store.project_tasks():
+                if task['status'] in AUTOMATION_ACTIVE and task['metadata'].get('automation_id') in selected:
+                    result = self.manager.stop_task(task['id'], reason='automation_canceled')
+                    stopped += result.status == 'canceled'
+            return {'canceled': len(self.automations.cancel(owner, selected)), 'stopped': stopped}
+
+    def _automation_roots(self):
+        roots = set(self.local_folder_grants)
+        if self.settings.mode in {'simulator', 'local-win'}:
+            roots.add(self.settings.workspace_root)
+        return roots
+
     def _automation_workspace(self, spec):
         if self.settings.mode not in {'local', 'local-mac', 'local-win', 'simulator'} or (self.settings.mode == 'local' and self.settings.docker_mode_enabled):
             raise ValueError('自动任务启动器需要本机 CLI 模式，或模拟预览模式')
-        roots = set(self.local_folder_grants)
-        if self.settings.mode == 'simulator':
-            roots.add(self.settings.workspace_root)
-        _, folder = resolve_local_folder(self.settings, spec['project_dir'], roots)
+        _, folder = resolve_local_folder(self.settings, spec['project_dir'], self._automation_roots())
         return {'project_dir': str(folder), 'control_dir': str(folder), 'exists': True, 'auto_create': False}
 
     def _dispatch_automation(self, spec, run):
@@ -269,54 +306,82 @@ class ControlPlane:
                 if not owner or owner.get('role') != 'admin':
                     raise ValueError('计划所有者已不存在或不再具有管理员权限')
                 workspace = self._automation_workspace(spec)
+                if run['trigger'] == 'schedule' and spec.get('end_at') and now > spec['end_at']:
+                    if existing:
+                        self.manager.stop_task(existing['id'], reason='automation_end')
+                    self.automations.finish(run['id'], 'skipped', existing['id'] if existing else None, '计划已到结束时间')
+                    self._automation_retry_at.pop(run['id'], None)
+                    return
+                expires = run['trigger'] == 'schedule' and next_occurrence(spec, max(run['created_at'], run['scheduled_at']))
+                if expires and now >= expires:
+                    if existing:
+                        self.manager.stop_task(existing['id'], reason='automation_overlap')
+                    self.automations.finish(run['id'], 'skipped', existing['id'] if existing else None, '已到下一轮，跳过这一轮')
+                    self._automation_retry_at.pop(run['id'], None)
+                    return
                 conflict = next((t for t in tasks if t['status'] in {'running', 'queued', 'waiting_recovery'}
                     and (not existing or t['id'] != existing['id'])
                     and (t.get('metadata', {}).get('automation_id') == spec['id']
                          or project_identity((t.get('metadata', {}).get('workspace') or {}).get('project_dir', '')) == project_identity(spec['project_dir']))), None)
                 if conflict and (spec['avoid_overlap'] or spec['session_mode'] == 'continue'):
-                    if existing:
-                        self.manager.stop_task(existing['id'], reason='automation_overlap')
-                    self.automations.finish(run['id'], 'skipped', existing['id'] if existing else None, '同项目或同计划仍有任务未结束，本次跳过')
-                    self._automation_retry_at.pop(run['id'], None)
+                    message = '等待同项目或同计划的任务结束'
+                    if run.get('message') != message:
+                        self.automations.finish(run['id'], 'claimed', existing['id'] if existing else run.get('task_id'), message)
+                    self._automation_retry_at[run['id']] = now + 3
                     return
-                if spec.get('end_at') and now > spec['end_at']:
-                    raise ValueError('计划已到结束时间')
-                expires = next_occurrence(spec, run.get('created_at', now))
-                if run['trigger'] == 'schedule' and expires and now >= expires:
-                    raise ValueError('等待执行已超过下一轮时间，本轮取消')
                 capacity = self.manager.capacity_status()
                 if capacity['available'] <= 0:
-                    self.automations.finish(run['id'], 'claimed', existing['id'] if existing else None, capacity['reason'])
+                    self.automations.finish(run['id'], 'claimed', existing['id'] if existing else run.get('task_id'), capacity['reason'])
                     self._automation_retry_at[run['id']] = now + 15
                     return
                 if existing:
                     task = self.store.get_task(existing['id'])
                 else:
+                    context = catalog_context(self, owner['name'], {'canonical_workspace': workspace['control_dir']})
+                    argv = [context.binary, 'exec', '--skip-git-repo-check']
+                    if context.profile:
+                        argv.extend(['--profile', context.profile])
+                    for override in context.overrides:
+                        argv.extend(['-c', override])
+                    argv.append('-')
+                    capabilities = {}
+                    if spec.get('reasoning_effort'):
+                        model = mapped_model(spec['model'])
+                        catalog = self.catalog.get(context)
+                        capabilities = next((row for row in catalog['models'] if model in (row['model'], row['id'])), {})
                     data = {**spec, 'workspace': workspace, 'user': owner, 'managed': True,
-                        'command': 'codex exec --skip-git-repo-check',
+                        'command': join_command(argv, windows=self.settings.mode == 'local-win'),
+                        'model_capabilities': capabilities,
                         'auto_restart': False, 'auto_continue_goal': False, 'workbench': True,
                         'launch_mode': 'draft', 'start_at': 0,
                         'automation_id': spec['id'], 'automation_run_id': run['id']}
+                    if context.codex_home and self.settings.mode in {'local', 'local-win', 'local-mac'}:
+                        data['network'] = {'env': {'CODEX_HOME': context.codex_home}}
                     if self.ui_settings.get('use_external_codex_config'):
                         data['codex_config'] = {'enabled': True, 'source_path': self.ui_settings.get('external_codex_path'),
                             'mount_path': self.ui_settings.get('codex_mount_path') or '/root/.codex'}
-                    if spec['session_mode'] == 'continue':
+                    source_id = run.get('task_id') if run['trigger'] == 'recovery' else None
+                    previous = []
+                    if spec['session_mode'] == 'continue' and not source_id:
                         previous = sorted([t for t in tasks if t.get('metadata', {}).get('automation_id') == spec['id']
                             and t['status'] not in AUTOMATION_ACTIVE
                             and not t.get('metadata', {}).get('deleted_at')
                             and not t.get('metadata', {}).get('archived')
                             and project_identity((t.get('metadata', {}).get('workspace') or {}).get('project_dir', '')) == project_identity(spec['project_dir'])],
                             key=lambda t: (t['created_at'], t['id']), reverse=True)
-                        if previous:
-                            source = self.store.get_task(previous[0]['id'])
-                            session = resumable_session(source)
-                            if session:
-                                data.update(command=recovery_command(data['command'], session, windows=self.settings.mode == 'local-win'),
-                                    conversation_id=conversation_key(previous[0]), continued_from_task_id=source.id, continued_from_session_id=session)
+                    source = next((t for t in tasks if t['id'] == source_id), None) if source_id else (previous[0] if previous else None)
+                    if source:
+                        session = resumable_session(self.store.get_task(source['id']))
+                        if session:
+                            data.update(command=recovery_command(data['command'], session, windows=self.settings.mode == 'local-win'),
+                                conversation_id=conversation_key(source), continued_from_task_id=source['id'], continued_from_session_id=session)
+                            if run['trigger'] == 'recovery':
+                                data['prompt'] = '服务关闭前这项任务被中断。请核对项目现状并继续完成原任务。\n\n' + spec['prompt']
                     task = self.manager.create_task_record(data)
                 self.store.patch_task(task.id, metadata={'launch_mode': 'now'})
                 self.manager.start_task(task.id)
-                self.automations.finish(run['id'], 'submitted', task.id, run.get('message', ''))
+                message = '已确认续跑' if run['trigger'] == 'recovery' else ('补跑一次' if now - run['scheduled_at'] > 300 else '')
+                self.automations.finish(run['id'], 'submitted', task.id, message)
                 self._automation_retry_at.pop(run['id'], None)
             except Exception as exc:
                 # Keep the persisted task association even if startup failed. Never create a duplicate.
@@ -421,7 +486,8 @@ class ControlPlane:
         # gather running and waiting tasks
         tasks = self.store.list_tasks(limit=500)
         running = [t for t in tasks if t.get("status") in {"queued", "running"}]
-        tasks = [t for t in tasks if t.get("metadata", {}).get("controller_owner") not in {"project_orchestrator", "legacy_history"}]
+        tasks = [t for t in tasks if t.get("metadata", {}).get("controller_owner") not in {"project_orchestrator", "legacy_history"}
+                 and not t.get("metadata", {}).get("automation_id")]
         scalable_statuses = {"pending"} if mode in {"local-mac", "local-win"} else {"pending", "waiting_recovery"}
         running_count = len(running)
         # record throughput sample
@@ -472,7 +538,7 @@ class ControlPlane:
             excess = sched.should_pause_some(running_count)
             if excess > 0:
                 # pause the newest running tasks (send to waiting_recovery)
-                for t in sorted([r for r in running if r.get("metadata", {}).get("controller_owner") != "project_orchestrator"], key=lambda x: x.get("updated_at", ""), reverse=True)[:excess]:
+                for t in sorted([r for r in tasks if r.get('status') in {'queued', 'running'}], key=lambda x: x.get("updated_at", ""), reverse=True)[:excess]:
                     try:
                         self.manager.stop_task(t["id"], reason="throughput_pause")
                     except Exception:
@@ -1937,10 +2003,15 @@ def make_handler(control: ControlPlane):
                 if not history_access:
                     raise ApiError(HTTPStatus.FORBIDDEN, '自动任务仅允许本机管理员管理')
                 if path == '/api/automations/folders' and method == 'GET':
-                    roots = set(control.local_folder_grants)
-                    if control.settings.mode == 'simulator':
-                        roots.add(control.settings.workspace_root)
-                    return list_local_folders(control.settings, (query.get('path') or [''])[0], roots)
+                    return list_local_folders(control.settings, (query.get('path') or [''])[0], control._automation_roots())
+                if path == '/api/automations/recovery':
+                    if method == 'GET':
+                        return control.automations.recovery(ctx['name'])
+                    if method == 'POST':
+                        data = self._read_json()
+                        return control.automations.confirm_recovery(ctx['name'], data.get('id'), data.get('decision'), control._cancel_automations)
+                if path == '/api/automations' and method == 'DELETE':
+                    return control._cancel_automations(ctx['name'])
                 if path == '/api/automations/options' and method == 'GET':
                     registered = control.platform_db.list_projects(ctx['name']) + control.codex_history.status().get('projects', [])
                     projects = {p['path']: {'path': p['path'], 'name': p['name']} for p in registered if p.get('path')}
@@ -1948,8 +2019,8 @@ def make_handler(control: ControlPlane):
                         folder = (task.get('metadata', {}).get('workspace') or {}).get('project_dir')
                         if folder:
                             projects.setdefault(folder, {'path': folder, 'name': project_label(folder)})
-                    catalog = catalog_snapshot(control, ctx['name'])
-                    models = catalog.get('models') or []
+                    catalog = catalog_snapshot(control, ctx['name']) if (query.get('include_models') or ['1'])[0] != '0' else None
+                    models = catalog['models'] if catalog else []
                     return {'projects': list(projects.values()), 'models': models, 'catalog': catalog,
                         'default_model': control.ui_settings.get('default_model', ''),
                         'default_effort': control.ui_settings.get('default_reasoning_effort', '')}
@@ -1969,13 +2040,22 @@ def make_handler(control: ControlPlane):
                         run['title'] = json.loads(run.pop('spec'))['title']
                         task = tasks.get(run.get('task_id'))
                         run['status'] = task['status'] if task and run['state'] == 'submitted' else run['state']
-                        run['session_id'] = task.get('session_id') if task else None
-                        if task and task['status'] == 'failed' and not run['message']:
-                            run['message'] = str(task.get('last_error_message') or task.get('last_error_code') or 'CLI 执行失败，打开会话查看完整输出')[:2000]
+                        run['session_id'] = task.get('session_id') if task and run['state'] != 'claimed' else None
+                        runtime = task['metadata'].get('runtime') or {} if task else {}
+                        reason = runtime.get('cancel_reason')
+                        if run['status'] == 'canceled' and reason in {'automation_service_stopped', 'automation_service_restarted'}:
+                            run['status'], run['message'] = 'interrupted', '服务停止时任务中断'
+                        elif run['status'] == 'canceled' and reason == 'schedule_deadline':
+                            run['message'] = '已达到设定的最长运行时间'
+                        elif run['status'] == 'failed':
+                            exit_code = runtime.get('exit_code')
+                            run['message'] = str(task.get('last_error_message') or task.get('last_error_code') or run['message']
+                                                 or (f'CLI 退出码 {exit_code}' if exit_code is not None else 'CLI 执行失败，请查看会话'))[:2000]
                     start = automation_number((query.get('start') or [time.time()])[0], '日历开始')
                     end = automation_number((query.get('end') or [start + 42 * 86400])[0], '日历结束')
                     return {'automations': control.automations.list(ctx['name']), 'runs': runs,
                         'events': control.automations.calendar(ctx['name'], start, end),
+                        'recovery': control.automations.recovery(ctx['name']),
                         'scheduler': {'last_tick_at': control._automation_tick_at, 'mode': control.settings.mode, 'server_time': time.time()}}
                 if path == '/api/automations/batch' and method == 'POST':
                     items = self._read_json().get('items')
@@ -2002,10 +2082,8 @@ def make_handler(control: ControlPlane):
                             control._cancel_unstarted_automation(parts[2])
                             return {'automation': result}
                     if method == 'DELETE':
-                        with control.automations.lock:
-                            control.automations.archive(ctx['name'], parts[2])
-                            control._cancel_unstarted_automation(parts[2])
-                        return {'archived': True}
+                        control.automations.get(ctx['name'], parts[2])
+                        return {'archived': True, **control._cancel_automations(ctx['name'], {parts[2]})}
                 if len(parts) == 4 and parts[3] == 'run' and method == 'POST':
                     return {'run': control.automations.manual(ctx['name'], parts[2], control._dispatch_automation)}
                 raise ApiError(HTTPStatus.NOT_FOUND, '未知自动任务接口')
@@ -2763,13 +2841,33 @@ def make_handler(control: ControlPlane):
 
 def create_server(settings: Settings | None = None) -> ThreadingHTTPServer:
     control = ControlPlane(settings)
-    server = ThreadingHTTPServer((control.settings.host, control.settings.port), make_handler(control))
+    try:
+        server = ThreadingHTTPServer((control.settings.host, control.settings.port), make_handler(control))
+    except OSError:
+        control.close()
+        raise
     server.control = control  # type: ignore[attr-defined]
     return server
 
 
-def main() -> None:
-    server = create_server()
+def serve(server: ThreadingHTTPServer) -> None:
+    if os.name == 'nt' and server.control.settings.mode == 'local-win':
+        try:
+            attach_windows_shutdown_job()
+        except OSError:
+            logging.exception('无法绑定 Windows 进程组，强制关闭服务时子进程可能存活')
+    stopped = False
+
+    def stop_service(_signum, _frame):
+        nonlocal stopped
+        if not stopped:
+            stopped = True
+            raise KeyboardInterrupt
+
+    for name in ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            signal.signal(signum, stop_service)
     host, port = server.server_address
     print(f"Codex task cluster WebUI: http://{host}:{port}", flush=True)
     try:
@@ -2777,11 +2875,13 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        server.control._scheduler_stop.set()
-        server.control._throughput_stop.set()
+        stopped = True
         server.server_close()
-        server.control.store.flush()
-        server.control.workflow.close()
+        server.control.close()
+
+
+def main() -> None:
+    serve(create_server())
 
 
 if __name__ == "__main__":
