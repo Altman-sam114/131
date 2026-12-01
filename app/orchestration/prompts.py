@@ -4,20 +4,27 @@ from __future__ import annotations
 from pathlib import Path
 from .models import json_text
 from .results import MAX_HANDOFF_BYTES, RESULT_SCHEMA, atomic_write, read_bounded, safe_path, sha256
+from ..workbench import has_goal_command
 
 
-def render_task(task):
+def render_task(task, *, include_objective=True):
     checks = "\n".join("- " + c["id"] + ": " + c["description"] for c in task["acceptance"])
-    return f"# {task['title']}\n\n任务：{task['id']}；目标版本：{task['revision']}\n\n## 目标\n{task['objective']}\n\n## 范围\n{task.get('scope', '')}\n\n## 验收标准\n{checks}\n\n验收方式：{task['review_policy']}\n"
+    objective = f"## 目标\n{task['objective']}\n\n" if include_objective else ""
+    return f"# {task['title']}\n\n任务：{task['id']}；目标版本：{task['revision']}\n\n{objective}## 范围\n{task.get('scope', '')}\n\n## 验收标准\n{checks}\n\n验收方式：{task['review_policy']}\n"
 
 
 def render_prompt(project, task, request):
     workspace = project["canonical_workspace"]
     parts = ["仅处理当前业务任务，遵守工作目录中的 AGENTS.md 和项目约束。保留已有改动。不要自行启动下一任务；会话结束不表示任务完成。"]
+    objective = task["objective"]
+    manual_goal = has_goal_command(objective)
+    goal_enabled = task.get("auto_continue_goal") or manual_goal
+    if goal_enabled:
+        parts.insert(0, objective if manual_goal else f"/goal {objective}")
     background = safe_path(workspace, ".codex-orchestrator/project.md")
     if background.is_file():
         parts.append("项目长期约束（用户维护）：\n" + read_bounded(background, 64 * 1024).decode("utf-8", "replace"))
-    parts.append(render_task(task))
+    parts.append(render_task(task, include_objective=not goal_enabled))
     if task.get("accepted_handoff_ref"):
         path = safe_path(workspace, task["accepted_handoff_ref"], exists=True)
         data = read_bounded(path, MAX_HANDOFF_BYTES)

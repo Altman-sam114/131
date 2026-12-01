@@ -180,6 +180,49 @@ class AutomationHTTPTests(unittest.TestCase):
         self.assertEqual(status, 400, data)
         self.assertIn('其他窗口', str(data))
 
+    def test_goal_setting_reaches_manual_and_scheduled_runs(self):
+        control = self.server.control
+        self.api('/api/automations', method='DELETE')
+        for fields, expected in [
+            ({}, True),
+            ({'auto_continue_goal': False}, False),
+            ({'auto_continue_goal': False, 'prompt': '/goal Simulator only'}, True),
+        ]:
+            with self.subTest(fields=fields):
+                status, data = self.api('/api/automations', {**self.payload(), 'start_at': time.time() + 0.3, **fields})
+                self.assertEqual(status, 200, data)
+                plan = data['automation']
+                self.addCleanup(self.api, f"/api/automations/{plan['id']}", method='DELETE')
+                self.assertEqual(plan['auto_continue_goal'], expected)
+                self.assertEqual(self.api(f"/api/automations/{plan['id']}/run", {})[0], 200)
+                runs = self.api('/api/automations')[1]['runs']
+                run = next(run for run in runs if run['automation_id'] == plan['id'] and run['trigger'] == 'manual')
+                task = control.store.get_task(run['task_id'])
+                self.assertEqual(task.metadata['auto_continue_goal'], expected)
+                self.assertEqual(task.metadata['auto_restart'], expected)
+                self.assertEqual(control.manager.execution_prompt(task), '/goal Simulator only' if expected else 'Simulator only')
+                control.manager.stop_task(task.id)
+                time.sleep(max(0, plan['start_at'] - time.time()))
+                control.automations.tick(control._dispatch_automation)
+                runs = self.api('/api/automations')[1]['runs']
+                scheduled = next(run for run in runs if run['automation_id'] == plan['id'] and run['trigger'] == 'schedule')
+                task = control.store.get_task(scheduled['task_id'])
+                self.assertEqual(task.metadata['auto_continue_goal'], expected)
+                if expected:
+                    deadline = time.monotonic() + 3
+                    while control.store.get_task(task.id).status == 'running' and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    waiting = control.store.get_task(task.id)
+                    self.assertEqual(waiting.status, 'waiting_recovery')
+                    self.assertTrue(waiting.metadata['runtime']['goal_continuation_pending'])
+                    control.store.patch_task(task.id, metadata={'runtime': {'next_retry_at': 0}})
+                    control._recovery_tick()
+                    resumed = control.store.get_task(task.id)
+                    self.assertEqual(resumed.status, 'running')
+                    self.assertEqual(resumed.metadata['runtime']['continuation_count'], 1)
+                    self.assertEqual(resumed.metadata['runtime']['error_retry_count'], 0)
+                self.api(f"/api/automations/{plan['id']}", method='DELETE')
+
     def test_batch_limits_permissions_and_invalid_item_atomicity(self):
         self.assertEqual(self.api('/api/automations/batch', {'items': []})[0], 400)
         self.assertEqual(self.api('/api/automations/batch', {'items': [self.payload()]*13})[0], 400)

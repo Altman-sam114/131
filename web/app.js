@@ -1284,6 +1284,7 @@ async function submitTaskForm(event, startImmediately = false) {
     prompt: fd.get('prompt'),
     command: fd.get('command'),
     terminal_mode: fd.get('terminal_mode') === 'pty',
+    auto_continue_goal: fd.get('terminal_mode') !== 'pty' && fd.get('auto_continue_goal') === 'on',
     model: effectiveModel,
     reasoning_effort: fd.get('reasoning_effort') || 'high',
     fast_mode: fd.get('fast_mode') === 'on',
@@ -1303,6 +1304,7 @@ async function submitTaskForm(event, startImmediately = false) {
     }
     await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
     form.reset();
+    $('#task-auto-goal').disabled = false;
     $('#task-create-dialog').close();
     await loadConfig();
   } catch (err) {
@@ -2339,6 +2341,7 @@ function addLocalImportPaths(paths) {
       model: state.settings.default_model || 'gpt-5.6-luna',
       reasoning: state.settings.default_reasoning_effort || 'high',
       fast: Boolean(state.settings.default_fast_mode),
+      goalEnabled: true,
       status: 'ready',
       message: '等待启动',
     });
@@ -2375,6 +2378,7 @@ function renderLocalImportItems() {
         <label class="local-import-fast"><input type="checkbox" data-local-field="fast"${item.fast ? ' checked' : ''}${locked ? ' disabled' : ''}> Fast</label>
       </div>
       <label class="local-import-prompt"${item.mode === 'new' ? '' : ' hidden'}>新会话提示词<textarea data-local-field="prompt" placeholder="输入要在此目录执行的新任务"${locked ? ' disabled' : ''}>${escapeHtml(item.prompt)}</textarea></label>
+      <label class="goal-toggle"><input type="checkbox" data-local-field="goalEnabled"${item.goalEnabled ? ' checked' : ''}${locked ? ' disabled' : ''}> /goal 持续推进</label>
       <div class="local-import-item-foot"><span class="local-import-item-status ${statusTone}">${escapeHtml(item.message)}</span><button type="button" data-local-action="start"${locked ? ' disabled' : ''}>${item.status === 'failed' ? '重试' : '创建并启动'}</button></div>
     </article>`;
   }).join('');
@@ -2400,6 +2404,7 @@ async function startLocalImportItem(item) {
         model: item.model,
         reasoning_effort: item.reasoning,
         fast_mode: item.fast,
+        auto_continue_goal: item.goalEnabled,
       }),
     });
     item.status = 'succeeded';
@@ -2504,6 +2509,9 @@ $('#active-user').addEventListener('change', async (event) => {
 $('#task-create-button')?.addEventListener('click', openTaskComposer);
 $$('button[data-view="tasks"]').filter(button => !button.closest('.tabs')).forEach(button => button.addEventListener('click', openTaskComposer));
 $('#task-form').addEventListener('submit', (event) => submitTaskForm(event, false));
+$('#task-terminal-mode').addEventListener('change', (event) => {
+  $('#task-auto-goal').disabled = event.target.value === 'pty';
+});
 $('#create-and-start').addEventListener('click', (event) => submitTaskForm(event, true));
 $('#task-owner').addEventListener('change', renderWorkspacePreview);
 $('#project-dir').addEventListener('input', renderWorkspacePreview);
@@ -2750,7 +2758,7 @@ $('#local-import-list').onchange = (event) => {
   const item = itemRoot && localImportItems.find((candidate) => candidate.id === itemRoot.dataset.localImportId);
   const field = event.target.dataset.localField;
   if (!item || !field) return;
-  item[field] = field === 'fast' ? event.target.checked : event.target.value;
+  item[field] = event.target.type === 'checkbox' ? event.target.checked : event.target.value;
 };
 $('#local-import-list').oninput = (event) => {
   const itemRoot = event.target.closest('[data-local-import-id]');

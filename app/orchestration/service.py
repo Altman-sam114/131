@@ -19,6 +19,7 @@ from .prompts import materialize_request, render_prompt
 from .results import MAX_HANDOFF_BYTES, MAX_RESULT_BYTES, atomic_write, normalize_acceptance, read_bounded, safe_path, sha256, validate_result, verify_acceptance
 from .runner import SimulatorRunner
 from .store import WorkflowStore, decode
+from ..workbench import has_goal_command
 
 
 class ProjectOrchestrator:
@@ -158,7 +159,7 @@ class ProjectOrchestrator:
                 raise WorkflowError("此用户在该主机的项目目录已登记", 409, "duplicate_workspace") from None
             project = self._project(conn, owner, project_id)
             if payload.get("objective"):
-                self._create_task(conn, project, {"title": payload.get("task_title", name), "objective": payload["objective"], "scope": payload.get("scope", ""), "acceptance": payload.get("acceptance", []), "review_policy": payload.get("review_policy", review)}, now)
+                self._create_task(conn, project, {"title": payload.get("task_title", name), "objective": payload["objective"], "scope": payload.get("scope", ""), "acceptance": payload.get("acceptance", []), "review_policy": payload.get("review_policy", review), "auto_continue_goal": payload.get("auto_continue_goal", True)}, now)
             self.store.event(conn, project_id, "project.created", now)
             return self._remember(conn, owner, "create_project", idempotency_key, payload, self._project_view(conn, project_id), now)
 
@@ -262,7 +263,7 @@ class ProjectOrchestrator:
         self.store.event(conn, project["id"], "project.mode_changed", now, payload={"mode": mode, "keep_task_id": keep_task_id})
 
     def _snapshot_revision(self, conn, task, now):
-        keys = ("id", "project_id", "kind", "title", "objective", "scope", "acceptance", "overrides", "review_policy", "revision", "finish_on_goal", "depends_on")
+        keys = ("id", "project_id", "kind", "title", "objective", "scope", "acceptance", "overrides", "review_policy", "revision", "finish_on_goal", "auto_continue_goal", "depends_on")
         snapshot = {key: task[key] for key in keys}
         conn.execute("insert into workflow_task_revisions(task_id,revision,payload_json,created_at) values(?,?,?,?)", (task["id"], task["revision"], json_text(snapshot), now))
 
@@ -283,7 +284,8 @@ class ProjectOrchestrator:
             conn.execute("insert into workflow_tasks(id,project_id,kind,title,objective,scope,acceptance_json,overrides_json,review_policy,position,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,?,?,?)", (task_id, project["id"], project["mode"], title, objective, scope, json_text(acceptance), json_text(overrides), review, position, now, now))
         except sqlite3.IntegrityError:
             raise WorkflowError("长期项目只能有一个未归档的持续任务", 409, "long_term_task_exists") from None
-        conn.execute("update workflow_tasks set finish_on_goal=? where id=?", (int(bool(payload.get("finish_on_goal", project["finish_on_goal"]))), task_id))
+        goal_enabled = bool(payload.get("auto_continue_goal", True)) or has_goal_command(objective)
+        conn.execute("update workflow_tasks set finish_on_goal=?,auto_continue_goal=? where id=?", (int(bool(payload.get("finish_on_goal", project["finish_on_goal"]))), int(goal_enabled), task_id))
         task = decode(conn.execute("select * from workflow_tasks where id=?", (task_id,)).fetchone())
         self._snapshot_revision(conn, task, now)
         if payload.get("insert_after_current"):
@@ -330,7 +332,8 @@ class ProjectOrchestrator:
         active = conn.execute("select id from execution_runs where task_id=? and status in ('claimed','starting','running','draining','unknown')", (task["id"],)).fetchone()
         status = "active" if active else "ready"
         conn.execute("update workflow_tasks set title=?,objective=?,scope=?,acceptance_json=?,overrides_json=?,review_policy=?,revision=revision+1,status=?,reviewed_revision=null,reviewed_run_id=null,protocol_failures=0,no_progress_count=0,updated_at=? where id=?", (title, objective, scope, json_text(acceptance), json_text(overrides), review, status, now, task["id"]))
-        conn.execute("update workflow_tasks set finish_on_goal=? where id=?", (int(bool(payload.get("finish_on_goal", task["finish_on_goal"]))), task["id"]))
+        goal_enabled = bool(payload.get("auto_continue_goal", task["auto_continue_goal"])) or has_goal_command(objective)
+        conn.execute("update workflow_tasks set finish_on_goal=?,auto_continue_goal=? where id=?", (int(bool(payload.get("finish_on_goal", task["finish_on_goal"]))), int(goal_enabled), task["id"]))
         self._snapshot_revision(conn, decode(conn.execute("select * from workflow_tasks where id=?", (task["id"],)).fetchone()), now)
         conn.execute("update workflow_projects set revision=revision+1,status=case when enabled=1 then 'ready' else status end,updated_at=? where id=?", (now, task["project_id"]))
         self.store.event(conn, task["project_id"], "task.revised", now, task["id"], payload={"revision": task["revision"] + 1, "applies": "next_run" if active else "now"})

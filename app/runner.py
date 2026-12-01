@@ -12,7 +12,7 @@ import threading
 import time
 from uuid import uuid4
 
-from .workbench import resumable_session
+from .workbench import execution_prompt, has_goal_command, resumable_session
 from .codex_adapter.launch import build_managed_argv, managed_command, is_codex_argv, execution_context_snapshot, safe_argv
 from .codex_adapter.events import normalize_event
 from .platform_compat import command_argv, join_command, windows_process_argv
@@ -100,21 +100,21 @@ def windows_command_line(command: str) -> str:
 
 
 def default_resume_command(prompt: str) -> str:
-    return "/goal resume" if "/goal" in prompt.lower() else "/resume"
+    return "/goal resume" if has_goal_command(prompt) else "/resume"
 
 
 def is_continuous_goal_task(task: Task) -> bool:
-    if orchestrator_owned(task):
+    if orchestrator_owned(task) or task.metadata.get("terminal_mode"):
         return False
-    prompt = task.prompt.lower()
+    prompt = task.prompt
     resume_command = str(task.metadata.get("resume_command") or "").lower()
     imported = bool(task.metadata.get("imported_local_task") or task.metadata.get("resume_latest"))
     default_enabled = (
-        "/goal" in prompt
+        has_goal_command(prompt)
         or resume_command.startswith("/goal")
         or (imported and bool(legacy_auto_restart(task)))
     )
-    return bool(task.metadata.get("auto_continue_goal", default_enabled)) and (default_enabled or bool(task.metadata.get("goal")))
+    return bool(task.metadata.get("auto_continue_goal", default_enabled))
 
 
 class TaskManager:
@@ -176,6 +176,12 @@ class TaskManager:
         managed = bool(data.get("managed", True))
         command = str(data.get("command") or self.settings.default_command)
         terminal_mode = bool(data.get("terminal_mode", False))
+        goal_enabled = not terminal_mode and (
+            has_goal_command(prompt) or bool(data.get("auto_continue_goal", False))
+        )
+        resume_command = data.get("resume_command") or default_resume_command(prompt)
+        if goal_enabled:
+            resume_command = "/goal resume"
         if terminal_mode and self.settings.mode not in {"local", "local-mac", "local-win", "simulator"}:
             raise ValueError("PTY execution requires a native runner")
         if terminal_mode and self.settings.mode == "local-win" and not windows_terminal_available():
@@ -208,7 +214,7 @@ class TaskManager:
             "launch_mode": str(data.get("launch_mode") or "now"),
             "conversation_id": str(data.get("conversation_id") or uuid4().hex),
             "goal": str(data.get("goal") or ""),
-            "auto_continue_goal": bool(data.get("auto_continue_goal", "/goal" in prompt.lower())),
+            "auto_continue_goal": goal_enabled,
             "max_restart_attempts": int(data.get("max_restart_attempts", self.settings.max_restart_attempts)),
             "command": command,
             "terminal_mode": terminal_mode,
@@ -221,9 +227,9 @@ class TaskManager:
             "reasoning_effort": reasoning_effort,
             "fast_mode": fast_mode,
             "managed": managed,
-            "auto_restart": False if terminal_mode else bool(data.get("auto_restart", self.settings.auto_restart_enabled)),
+            "auto_restart": not terminal_mode and (goal_enabled or bool(data.get("auto_restart", self.settings.auto_restart_enabled))),
             "recover_delay_seconds": int(60 if data.get("recover_delay_seconds") in (None, "") else data.get("recover_delay_seconds")),
-            "resume_command": str(data.get("resume_command") or ("/goal resume" if data.get("goal") else default_resume_command(prompt))),
+            "resume_command": str(resume_command),
             "cpu_limit": str(data.get("cpu_limit") or "1000m"),
             "memory_limit": str(data.get("memory_limit") or "1Gi"),
             "continued_from_task_id": str(data.get("continued_from_task_id") or ""),
@@ -750,13 +756,7 @@ class TaskManager:
         threading.Thread(target=collect, daemon=True).start()
         return started
 
-    @staticmethod
-    def execution_prompt(task: Task) -> str:
-        goal = str(task.metadata.get("goal") or "").strip()
-        if not goal or task.prompt.lstrip().startswith('/goal'):
-            return task.prompt
-        operation = '/goal edit' if task.metadata.get('continued_from_session_id') else '/goal'
-        return f"{operation} {goal}\n\n本轮要求：\n{task.prompt}"
+    execution_prompt = staticmethod(execution_prompt)
 
     @staticmethod
     def recovery_prompt(task: Task, *, windows: bool = False) -> str:
@@ -764,7 +764,7 @@ class TaskManager:
             reason = str((task.metadata.get('runtime') or {}).get('retry_reason') or '')
             return TaskManager.execution_prompt(task) + (f"\n\n上一轮执行未能续接；请核对工作区现场后继续。原因：{reason}" if reason else '')
         goal = str(task.metadata.get('goal') or '').strip()
-        if goal:
+        if goal and task.metadata.get("auto_continue_goal") is not False:
             return f"/goal edit {goal}\n\n/goal resume"
         return str(task.metadata.get('resume_command') or default_resume_command(task.prompt))
 

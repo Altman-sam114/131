@@ -22,7 +22,7 @@ def decode(row):
     for key, name in JSON_FIELDS.items():
         if key in result:
             result[name] = json.loads(result.pop(key) or "{}")
-    for key in ("enabled", "finish_on_goal", "require_review", "process_stopped", "accepted", "next_task_next_window"):
+    for key in ("enabled", "finish_on_goal", "auto_continue_goal", "require_review", "process_stopped", "accepted", "next_task_next_window"):
         if key in result:
             result[key] = bool(result[key])
     return result
@@ -141,6 +141,9 @@ class WorkflowStore:
                     if name not in columns:
                         conn.execute(f"alter table workflow_tasks add column {name} {declaration}")
                 conn.execute("insert or ignore into workflow_schema_migrations values(2,strftime('%s','now'))")
+                if "auto_continue_goal" not in columns:
+                    conn.execute("alter table workflow_tasks add column auto_continue_goal integer not null default 0")
+                conn.execute("insert or ignore into workflow_schema_migrations values(3,strftime('%s','now'))")
             finally:
                 conn.close()
 

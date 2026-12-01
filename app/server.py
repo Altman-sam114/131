@@ -9,7 +9,7 @@ import logging
 import mimetypes
 import os
 import platform
-from .workbench import build_workbench, conversation_key, control_policy, resumable_session
+from .workbench import build_workbench, conversation_key, control_policy, has_goal_command, resumable_session
 from .terminal_runtime import windows_terminal_available
 import getpass
 import re
@@ -352,7 +352,7 @@ class ControlPlane:
                     data = {**spec, 'workspace': workspace, 'user': owner, 'managed': True,
                         'command': join_command(argv, windows=self.settings.mode == 'local-win'),
                         'model_capabilities': capabilities,
-                        'auto_restart': False, 'auto_continue_goal': False, 'workbench': True,
+                        'auto_restart': spec['auto_continue_goal'], 'workbench': True,
                         'launch_mode': 'draft', 'start_at': 0,
                         'automation_id': spec['id'], 'automation_run_id': run['id']}
                     if context.codex_home and self.settings.mode in {'local', 'local-win', 'local-mac'}:
@@ -376,7 +376,7 @@ class ControlPlane:
                             data.update(command=recovery_command(data['command'], session, windows=self.settings.mode == 'local-win'),
                                 conversation_id=conversation_key(source), continued_from_task_id=source['id'], continued_from_session_id=session)
                             if run['trigger'] == 'recovery':
-                                data['prompt'] = '服务关闭前这项任务被中断。请核对项目现状并继续完成原任务。\n\n' + spec['prompt']
+                                data['prompt'] = spec['prompt'] + '\n\n服务关闭前这项任务被中断。请核对项目现状并继续完成原任务。'
                     task = self.manager.create_task_record(data)
                 self.store.patch_task(task.id, metadata={'launch_mode': 'now'})
                 self.manager.start_task(task.id)
@@ -576,6 +576,8 @@ class ControlPlane:
         scheduler = self.recovery_scheduler
         scheduler["max_window"] = int(self.ui_settings.get("recovery_max_window") or 16)
         if not self.ui_settings.get("auto_recover_enabled", True):
+            capacity = self.manager.capacity_status()['available']
+            self._recover_waiting_project_window(capacity, set(), goal_turn_only=True)
             scheduler["state"] = "disabled"
             return
         now = time.time()
@@ -705,7 +707,7 @@ class ControlPlane:
                 running.append(task)
         return running
 
-    def _recover_waiting_project_window(self, available: int, active_projects: set[str]) -> list:
+    def _recover_waiting_project_window(self, available: int, active_projects: set[str], *, goal_turn_only: bool = False) -> list:
         recovered = []
         seen_projects = set(active_projects)
         limit = self.settings.max_restart_attempts
@@ -721,6 +723,8 @@ class ControlPlane:
             if not bool(metadata.get("auto_restart", True)):
                 continue
             runtime = metadata.get("runtime") if isinstance(metadata.get("runtime"), dict) else {}
+            if goal_turn_only and not (runtime.get("goal_continuation_pending") and metadata.get("auto_continue_goal")):
+                continue
             task_limit = int(metadata.get("max_restart_attempts", limit))
             if not runtime.get("goal_continuation_pending") and task_limit > 0 and int(runtime.get("error_retry_count", runtime.get("restart_count", 0)) or 0) >= task_limit:
                 self.store.patch_task(item["id"], metadata={"runtime": {"waiting_recovery":False,"recovery_exhausted":True,"finished_at":now}})
@@ -2466,6 +2470,7 @@ def make_handler(control: ControlPlane):
                 if not native_local:
                     raise ApiError(HTTPStatus.CONFLICT, "local task import requires a native local runner")
                 body = self._read_json()
+                goal_enabled = control_policy({'auto_continue_goal': body.get('auto_continue_goal', True)})['auto_continue_goal']
                 root, folder = resolve_local_folder(control.settings, str(body.get("project_dir") or ""), control.local_folder_grants)
                 session_mode = "new" if str(body.get("session_mode") or "latest").lower() == "new" else "latest"
                 # latest imports resume the continuous goal loop; plain /resume exits after one turn
@@ -2473,7 +2478,8 @@ def make_handler(control: ControlPlane):
                 if session_mode == "new":
                     prompt = str(body.get("prompt") or "").strip()
                 else:
-                    prompt = str(body.get("prompt") or "/goal resume").strip() or "/goal resume"
+                    resume_prompt = "/goal resume" if goal_enabled else "/resume"
+                    prompt = str(body.get("prompt") or "").strip() or resume_prompt
                 if session_mode == "new" and not prompt:
                     raise ApiError(HTTPStatus.BAD_REQUEST, "prompt is required when creating a new local session")
                 if control.settings.mode == "local-mac":
@@ -2511,12 +2517,8 @@ def make_handler(control: ControlPlane):
                     "managed": True,
                     "auto_restart": bool(control.ui_settings.get("auto_recover_enabled", True)),
                     "recover_delay_seconds": int(60 if recover_delay in (None, "") else recover_delay),
-                    "resume_command": (
-                        str(body.get("resume_command") or "/goal resume")
-                        if session_mode == "latest"
-                        else str(body.get("resume_command") or "/resume")
-                    ),
-                    "auto_continue_goal": True if session_mode == "latest" else bool(body.get("auto_continue_goal", False)),
+                    "resume_command": body.get("resume_command"),
+                    "auto_continue_goal": goal_enabled,
                     "workspace": {
                         "project_dir": str(folder),
                         "control_dir": str(folder),
@@ -2545,6 +2547,7 @@ def make_handler(control: ControlPlane):
                 data["reasoning_effort"] = str(data.get("reasoning_effort") or control.ui_settings.get("default_reasoning_effort") or "high")
                 data["fast_mode"] = bool(data.get("fast_mode", control.ui_settings.get("default_fast_mode", False)))
                 data["managed"] = bool(data.get("managed", True))
+                data.setdefault("auto_continue_goal", data["managed"] and data.get("auto_restart") is not False)
                 data["auto_restart"] = bool(data.get("auto_restart", control.ui_settings.get("auto_recover_enabled", True)))
                 data["user"] = task_owner_from_payload(data, ctx)
                 recover_delay = control.ui_settings.get("recover_delay_seconds")
@@ -2594,6 +2597,8 @@ def make_handler(control: ControlPlane):
                     for key in ("command", "network", "node", "codex_config", "workspace", "model", "model_name", "reasoning_effort", "fast_mode", "managed", "auto_restart", "recover_delay_seconds", "resume_command", "cpu_limit", "memory_limit"):
                         if key in data:
                             metadata[key] = data[key]
+                    if 'prompt' in data and has_goal_command(str(data['prompt'])) and not task.metadata.get('terminal_mode'):
+                        metadata.update(auto_continue_goal=True, auto_restart=True, resume_command='/goal resume')
                     if "git_account_id" in data or "git_account" in data:
                         git_account = resolve_task_git_account(control, data, ctx)
                         metadata["git_account"] = git_account
@@ -2680,7 +2685,10 @@ def make_handler(control: ControlPlane):
                         data=self._read_json()
                         prompt=str(data.get('prompt') or '').strip()
                         if not prompt: raise ValueError('提示词不能为空')
-                        updated=control.store.update_task_fields(task_id,prompt=prompt,message='pending prompt edited')
+                        metadata = {}
+                        if has_goal_command(prompt) and not task.metadata.get('terminal_mode'):
+                            metadata.update(auto_continue_goal=True, auto_restart=True, resume_command='/goal resume')
+                        updated=control.store.update_task_fields(task_id,prompt=prompt,metadata=metadata,message='pending prompt edited')
                         return {'task':updated.to_dict()}
                 if len(parts) == 4 and parts[3] == "control" and method == "PATCH":
                     with control.manager._admission_lock:
@@ -2690,8 +2698,10 @@ def make_handler(control: ControlPlane):
                         policy = control_policy(data, {key: task.metadata.get(key) for key in ('goal','auto_restart','auto_continue_goal','recover_delay_seconds','max_restart_attempts','start_at','stop_at','run_for_seconds') if key in task.metadata})
                         if task.metadata.get('terminal_mode') and (policy.get('auto_restart') or policy.get('auto_continue_goal')):
                             raise ValueError('交互终端请手动重建；自动管控适用于标准 CLI 会话')
-                        if 'goal' in policy:
-                            policy['resume_command'] = '/goal resume' if policy['goal'] else '/resume'
+                        if policy.get('auto_continue_goal'):
+                            policy.update(auto_restart=True, resume_command='/goal resume')
+                        elif 'auto_continue_goal' in data or 'goal' in data:
+                            policy['resume_command'] = '/resume'
                         if task.status == 'pending':
                             policy['launch_mode'] = 'scheduled' if policy.get('start_at') else task.metadata.get('launch_mode', 'now')
                         if task.status in {'running','waiting_recovery'} and 'run_for_seconds' in policy:
@@ -2742,7 +2752,7 @@ def make_handler(control: ControlPlane):
                             "managed": True,
                             "auto_restart": bool(source.metadata.get("auto_restart", True)),
                             "recover_delay_seconds": source.metadata.get("recover_delay_seconds", 60),
-                            "resume_command": source.metadata.get("resume_command", "/resume"),
+                            "resume_command": source.metadata.get("resume_command", "/resume") if not source.metadata.get('auto_continue_goal') else None,
                             "workspace": dict(source.metadata.get("workspace") or {}),
                             "network": dict(source.metadata.get("network") or {}),
                             "node": dict(source.metadata.get("node") or {}),
@@ -2762,9 +2772,9 @@ def make_handler(control: ControlPlane):
                                 resolve_workspace(control.settings, {'workspace': {'project_dir':target,'auto_create':False}}, control.ui_settings, ctx, group=group_policy(control,ctx.get('group','default')))
                             follow_up['workspace']={**follow_up['workspace'], 'project_dir':target, 'control_dir':target}
                         follow_up['workbench'] = bool(source.metadata.get('workbench'))
-                        timing = control_policy({key:data[key] for key in ('start_at','stop_at','run_for_seconds') if key in data})
-                        follow_up.update(timing)
-                        if timing.get('start_at', 0) > time.time():
+                        policy = control_policy({key:data[key] for key in ('start_at','stop_at','run_for_seconds','auto_continue_goal') if key in data})
+                        follow_up.update(policy)
+                        if policy.get('start_at', 0) > time.time():
                             follow_up['launch_mode'] = 'scheduled'
                             continued = control.manager.create_task_record(follow_up)
                         else:

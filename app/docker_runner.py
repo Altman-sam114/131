@@ -14,6 +14,7 @@ from uuid import uuid4
 from .config import Settings
 from .models import Task
 from .kubernetes import recovery_command
+from .workbench import execution_prompt, resumable_session
 
 DOCKER_TIMEOUT_SECONDS = 30
 MOCK_STREAM_INTERVAL = 0.15
@@ -107,7 +108,6 @@ def build_run_script(task: Task, settings: Settings, resume_mode: bool = False) 
     )
     if resume_mode:
         resume_command = str(task.metadata.get("resume_command") or "/resume")
-        from .workbench import resumable_session
         resume_cli = recovery_command(command, resumable_session(task) or None)
         return f'{github_bootstrap}{prepare_codex_home}cd "$CODEX_WORKDIR" && printf \'%s\\n\' "{resume_command}" | {resume_cli}'
     return f'{github_bootstrap}{prepare_codex_home}cd "$CODEX_WORKDIR" && printf \'%s\\n\' "$CODEX_PROMPT" | {command}'
@@ -121,7 +121,7 @@ def build_env_list(task: Task, settings: Settings) -> list[str]:
     env_map: dict[str, str] = {
         "CODEX_TASK_ID": task.id,
         "CODEX_TASK_TITLE": task.title,
-        "CODEX_PROMPT": task.prompt,
+        "CODEX_PROMPT": execution_prompt(task),
         "CODEX_WORKDIR": workspace_mount,
         "CODEX_NETWORK_MODE": str(network.get("mode") or "bridge"),
     }

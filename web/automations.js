@@ -158,6 +158,7 @@ const automationPanel = (() => {
       <header class="auto-dialog-header"><div><span class="eyebrow">A LITTLE PLANNING GOES A LONG WAY</span><h2 id="auto-editor-title">安排一个新任务</h2><p>写下目标，选好时间。无需守在屏幕前。</p></div><button type="button" data-auto-close="auto-editor" aria-label="关闭编辑器">×</button></header>
       <div class="auto-editor-layout"><div class="auto-editor-main">
         <div class="auto-form-section-title"><span>01</span><h3>要做什么</h3></div>
+        <label class="goal-toggle"><input id="auto-goal" type="checkbox" checked> /goal 持续推进</label>
         <label>任务提示词<textarea id="auto-prompt" rows="5" required maxlength="50000" autofocus placeholder="例如：检查登录流程，修复发现的问题，并补上回归测试。完成后给我一份变更说明。"></textarea></label>
         <label>任务名称 <span class="auto-optional">可选，留空从提示词生成</span><input id="auto-title" maxlength="120" placeholder="给这项任务起个名字"></label>
         <label>项目文件夹<div class="auto-input-action"><input id="auto-project" list="auto-project-options" required placeholder="选择项目，或粘贴绝对路径"><button type="button" data-auto-folder="auto-project">浏览</button></div></label>
@@ -262,6 +263,7 @@ const automationPanel = (() => {
     editing=copy?null:spec?.id||null;editingVersion=editing?spec.updated_at:null;$('auto-form').reset();$('auto-editor-error').textContent='';
     $('auto-editor-title').textContent=copy?'复制为新任务':spec?'编辑任务安排':'安排一个新任务';
     $('auto-title').value=spec?spec.title+(copy?' · 副本':''):'';$('auto-prompt').value=spec?.prompt||'';
+    $('auto-goal').checked=spec?.auto_continue_goal!==false;
     $('auto-project').value=spec?.project_dir||options.projects[0]?.path||'';
     $('auto-model').value=spec?.model || (window.CodexCatalog.snapshot.available ? defaultModel() : '');
     updateEfforts($('auto-effort'), $('auto-model').value, spec?.reasoning_effort ?? options.default_effort, Boolean(spec));
@@ -286,7 +288,7 @@ const automationPanel = (() => {
   function editorPayload(preview=false) {
     const tz=$('auto-timezone').value.trim(),prompt=$('auto-prompt').value.trim();
     return {title:$('auto-title').value.trim()||prompt.split('\n')[0].slice(0,60)||(preview?'预览':''),prompt:prompt||(preview?'预览':''),project_dir:$('auto-project').value.trim()||(preview?'预览':''),
-      model:$('auto-model').value.trim()||(preview?'codex':''),reasoning_effort:$('auto-effort').value,session_mode:$('auto-session-mode').value,
+      model:$('auto-model').value.trim()||(preview?'codex':''),reasoning_effort:$('auto-effort').value,session_mode:$('auto-session-mode').value,auto_continue_goal:$('auto-goal').checked,
       kind:$('auto-kind').value,start_at:timestamp($('auto-start').value,tz),end_at:$('auto-end').value?timestamp($('auto-end').value,tz):0,
       timezone:tz,interval_hours:Number($('auto-interval').value),weekdays:[...document.querySelectorAll('#auto-weekdays input:checked')].map(n=>Number(n.value)),
       max_runs:$('auto-kind').value==='interval'?Number($('auto-count').value):0,
@@ -388,11 +390,11 @@ const automationPanel = (() => {
   }
 
   function readSlots() {
-    slots=[...$('auto-relay-slots').querySelectorAll('.auto-relay-slot')].map(row=>Object.fromEntries([...row.querySelectorAll('[data-slot-field]')].map(n=>[n.dataset.slotField,n.value])));
+    slots=[...$('auto-relay-slots').querySelectorAll('.auto-relay-slot')].map(row=>Object.fromEntries([...row.querySelectorAll('[data-slot-field]')].map(n=>[n.dataset.slotField,n.type==='checkbox'?n.checked:n.value])));
   }
   function saveBatchDraft() {readSlots();storeDraft('batch-v2',{values:formValues('auto-relay-form'),slots});}
   function renderSlots(focusIndex=null) {
-    $('auto-relay-slots').innerHTML=slots.map((s,i)=>`<section class="auto-relay-slot"><header><span class="auto-slot-index">${String(i+1).padStart(2,'0')}</span><strong>第 ${i+1} 轮</strong><div class="auto-slot-actions"><button type="button" data-auto-slot="up" data-index="${i}" aria-label="第 ${i+1} 轮上移" ${i===0?'disabled':''}>↑</button><button type="button" data-auto-slot="down" data-index="${i}" aria-label="第 ${i+1} 轮下移" ${i===slots.length-1?'disabled':''}>↓</button><button type="button" data-auto-slot="copy" data-index="${i}" ${slots.length>=12?'disabled':''}>复制</button><button type="button" data-auto-slot="remove" data-index="${i}" aria-label="移除第 ${i+1} 轮" ${slots.length===1?'disabled':''}>×</button></div></header><div class="auto-slot-content"><div><label>任务名称 <span class="auto-optional">可选</span><input data-slot-field="title" maxlength="120" value="${e(s.title||'')}" placeholder="从提示词自动生成"></label><label>启动时间<input data-slot-field="at" type="datetime-local" required value="${e(s.at)}"></label></div><label>任务提示词<textarea data-slot-field="prompt" rows="3" required maxlength="50000" placeholder="这一轮希望完成什么？">${e(s.prompt||'')}</textarea></label></div><details ${s.path||s.model||s.effort?'open':''}><summary>此轮独立配置 <span>留空使用默认</span></summary><div class="auto-slot-overrides"><label>项目<div class="auto-input-action"><input id="auto-relay-path-${i}" data-slot-field="path" list="auto-project-options" value="${e(s.path||'')}"><button type="button" data-auto-folder="auto-relay-path-${i}">浏览</button></div></label>${picker('模型', `data-slot-field="model" value="${e(s.model||'')}"`, true)}<label>推理强度<select data-slot-field="effort"></select></label></div></details></section>`).join('');
+    $('auto-relay-slots').innerHTML=slots.map((s,i)=>`<section class="auto-relay-slot"><header><span class="auto-slot-index">${String(i+1).padStart(2,'0')}</span><strong>第 ${i+1} 轮</strong><div class="auto-slot-actions"><button type="button" data-auto-slot="up" data-index="${i}" aria-label="第 ${i+1} 轮上移" ${i===0?'disabled':''}>↑</button><button type="button" data-auto-slot="down" data-index="${i}" aria-label="第 ${i+1} 轮下移" ${i===slots.length-1?'disabled':''}>↓</button><button type="button" data-auto-slot="copy" data-index="${i}" ${slots.length>=12?'disabled':''}>复制</button><button type="button" data-auto-slot="remove" data-index="${i}" aria-label="移除第 ${i+1} 轮" ${slots.length===1?'disabled':''}>×</button></div></header><div class="auto-slot-content"><div><label>任务名称 <span class="auto-optional">可选</span><input data-slot-field="title" maxlength="120" value="${e(s.title||'')}" placeholder="从提示词自动生成"></label><label>启动时间<input data-slot-field="at" type="datetime-local" required value="${e(s.at)}"></label></div><label>任务提示词<textarea data-slot-field="prompt" rows="3" required maxlength="50000" placeholder="这一轮希望完成什么？">${e(s.prompt||'')}</textarea></label></div><label class="goal-toggle"><input type="checkbox" data-slot-field="auto_continue_goal" ${s.auto_continue_goal!==false?'checked':''}> /goal 持续推进</label><details ${s.path||s.model||s.effort?'open':''}><summary>此轮独立配置 <span>留空使用默认</span></summary><div class="auto-slot-overrides"><label>项目<div class="auto-input-action"><input id="auto-relay-path-${i}" data-slot-field="path" list="auto-project-options" value="${e(s.path||'')}"><button type="button" data-auto-folder="auto-relay-path-${i}">浏览</button></div></label>${picker('模型', `data-slot-field="model" value="${e(s.model||'')}"`, true)}<label>推理强度<select data-slot-field="effort"></select></label></div></details></section>`).join('');
     modelFields($('auto-relay-slots')).forEach((field, index) => {
       showPicker(field);
       const model = slots[index].model;
@@ -441,7 +443,7 @@ const automationPanel = (() => {
   $('auto-relay-form').onsubmit=async ev=>{
     ev.preventDefault();if(mutating)return;mutating=true;$('auto-relay-save').disabled=true;$('auto-relay-error').textContent='';
     try {
-      readSlots();const items=slots.map((s,i)=>({title:s.title.trim()||s.prompt.trim().split('\n')[0].slice(0,60)||`第 ${i+1} 轮`,prompt:s.prompt.trim(),project_dir:s.path?.trim()||$('auto-relay-project').value.trim(),model:s.model?.trim()||$('auto-relay-model').value.trim(),reasoning_effort:s.effort||(s.model?.trim()?'':$('auto-relay-effort').value),kind:$('auto-relay-repeat').value,start_at:timestamp(s.at),timezone:zone,run_for_seconds:Number($('auto-relay-duration').value),session_mode:'new',enabled:true,avoid_overlap:true,missed_policy:'latest'}));
+      readSlots();const items=slots.map((s,i)=>({title:s.title.trim()||s.prompt.trim().split('\n')[0].slice(0,60)||`第 ${i+1} 轮`,prompt:s.prompt.trim(),auto_continue_goal:s.auto_continue_goal!==false,project_dir:s.path?.trim()||$('auto-relay-project').value.trim(),model:s.model?.trim()||$('auto-relay-model').value.trim(),reasoning_effort:s.effort||(s.model?.trim()?'':$('auto-relay-effort').value),kind:$('auto-relay-repeat').value,start_at:timestamp(s.at),timezone:zone,run_for_seconds:Number($('auto-relay-duration').value),session_mode:'new',enabled:true,avoid_overlap:true,missed_policy:'latest'}));
       if(items.some((s,i)=>s.start_at<=Date.now()/1000||i&&s.start_at<=items[i-1].start_at))throw new Error('请按先后顺序设置未来时间，也可点击「按间隔排列」自动调整');
       await api('/api/automations/batch',{method:'POST',body:JSON.stringify({items})});clearDraft('batch-v2');$('auto-relay-dialog').close();focusDay(items[0].start_at);switchTab('schedule');feedback(`${items.length} 个任务已安排。`);await load();
     }catch(err){$('auto-relay-error').textContent=err.message;}finally{mutating=false;$('auto-relay-save').disabled=false;}

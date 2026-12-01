@@ -231,7 +231,7 @@ class WorkflowTests(unittest.TestCase):
     def test_two_controllers_excluded_and_schema_repeated(self):
         with self.assertRaises(WorkflowError):ProjectOrchestrator(self.root/'platform.db')
         WorkflowStore(self.root/'platform.db').migrate()
-        with self.service.store.read() as c:self.assertEqual(c.execute('select max(version) from workflow_schema_migrations').fetchone()[0],2)
+        with self.service.store.read() as c:self.assertEqual(c.execute('select max(version) from workflow_schema_migrations').fetchone()[0],3)
 
     def test_modes_preserve_history_and_validate_before_drain(self):
         a=self.task();b=self.task('B');self.start([{'stopped':False}])

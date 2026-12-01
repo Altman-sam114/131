@@ -2529,3 +2529,29 @@ dialog header h2 {
   font-size: .8rem;
 }
 .catalog-status button { font-size: inherit; min-height: 32px; }
+.goal-toggle:has(input[type="checkbox"]) {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 8px;
+  width: fit-content;
+  min-height: 36px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-bright);
+  border-radius: 8px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.goal-toggle:has(input:checked:not(:disabled)) {
+  color: var(--accent-strong);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.goal-toggle:has(input:disabled) { opacity: .55; cursor: default; }
+.goal-toggle input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}

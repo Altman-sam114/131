@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from .workbench import has_goal_command
 
 ACTIVE = {'pending', 'queued', 'running', 'waiting_recovery'}
 DEFAULT_INTERVAL_RUNS = 3
@@ -43,10 +44,11 @@ def normalize(data, current=None):
     result['reasoning_effort'] = merged.get('reasoning_effort', 'high')
     if result['reasoning_effort'] not in {'', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}:
         raise ValueError('请选择支持的思考强度')
-    for key, default in [('enabled', True), ('avoid_overlap', True)]:
+    for key, default in [('enabled', True), ('avoid_overlap', True), ('auto_continue_goal', True)]:
         result[key] = merged.get(key, default)
         if not isinstance(result[key], bool):
             raise ValueError(f'{key}必须为布尔值')
+    result['auto_continue_goal'] |= has_goal_command(result['prompt'])
     result['session_mode'] = merged.get('session_mode', 'new')
     if result['session_mode'] not in {'new', 'continue'}:
         raise ValueError('会话模式无效')
@@ -160,7 +162,9 @@ class AutomationStore:
 
     @staticmethod
     def unpack(row):
-        return {'max_runs': 0, **json.loads(row['spec']), **{k: row[k] for k in ('id', 'owner', 'next_at', 'created_at', 'updated_at', 'archived')}}
+        spec = json.loads(row['spec'])
+        spec.setdefault('auto_continue_goal', has_goal_command(spec['prompt']))
+        return {'max_runs': 0, **spec, **{k: row[k] for k in ('id', 'owner', 'next_at', 'created_at', 'updated_at', 'archived')}}
 
     def get(self, owner, ident):
         with self.connect() as db:

@@ -117,8 +117,27 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(self.api(f"/api/tasks/{task['id']}/control",{'goal':'x'},'PATCH',user='developer')[0],403)
 
     def test_invalid_schedules_and_policy(self):
-        for data in [{'start_at':float('nan')},{'run_for_seconds':-2},{'start_at':100,'stop_at':50},{'auto_continue_goal':True},{'auto_restart':'false'}]:
+        for data in [{'start_at':float('nan')},{'run_for_seconds':-2},{'start_at':100,'stop_at':50},{'auto_continue_goal':'true'},{'auto_restart':'false'}]:
             with self.assertRaises(ValueError):control_policy(data)
+
+    def test_goal_defaults_and_explicit_command_without_separate_objective(self):
+        base = {'title': 'Goal draft', 'prompt': '检查项目', 'start_immediately': False,
+                'launch_mode': 'draft', 'workspace': {'project_dir': str(self.root)}}
+        for fields, expected in [
+            ({}, True),
+            ({'auto_continue_goal': False}, False),
+            ({'auto_continue_goal': False, 'auto_restart': False, 'prompt': '/goal 检查项目'}, True),
+        ]:
+            with self.subTest(fields=fields):
+                status, response = self.api('/api/tasks', {**base, **fields})
+                self.assertEqual(status, 200, response)
+                task = self.control.store.get_task(response['task']['id'])
+                self.assertEqual(task.metadata['auto_continue_goal'], expected)
+                self.assertEqual(task.prompt, fields.get('prompt', base['prompt']))
+                self.assertEqual(self.control.manager.execution_prompt(task), '/goal 检查项目' if expected else '检查项目')
+                self.assertEqual(task.metadata['resume_command'], '/goal resume' if expected else '/resume')
+                if expected:
+                    self.assertTrue(task.metadata['auto_restart'])
 
     def test_project_aliases_are_one_project(self):
         from app.platform_compat import project_identity

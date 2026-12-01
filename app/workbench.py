@@ -4,6 +4,21 @@ import math
 from .platform_compat import project_identity, project_label
 
 ACTIVE = {'pending', 'queued', 'running', 'waiting_recovery'}
+GOAL_COMMAND = re.compile(r'^[ \t]*/goal(?=\s|$)', re.I | re.M)
+
+
+def has_goal_command(prompt):
+    return bool(GOAL_COMMAND.search(prompt))
+
+
+def execution_prompt(task):
+    if has_goal_command(task.prompt) or task.metadata.get("auto_continue_goal") is False:
+        return task.prompt
+    goal = str(task.metadata.get("goal") or "").strip()
+    if not goal:
+        return f"/goal {task.prompt}" if task.metadata.get("auto_continue_goal") and task.prompt.strip() else task.prompt
+    operation = '/goal edit' if task.metadata.get('continued_from_session_id') else '/goal'
+    return f"{operation} {goal}\n\n本轮要求：\n{task.prompt}"
 
 
 def conversation_key(task):
@@ -42,10 +57,6 @@ def control_policy(data, current=None):
             result[key] = value
     if result.get('start_at') and result.get('stop_at') and result['stop_at'] <= result['start_at']:
         raise ValueError('停止时间必须晚于开始时间')
-    if result.get('auto_continue_goal') and not result.get('goal'):
-        raise ValueError('请先设置目标，再开启持续推进')
-    if result.get('auto_continue_goal') and not result.get('auto_restart', True):
-        raise ValueError('持续推进需要开启自动重连')
     return result
 
 

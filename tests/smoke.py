@@ -430,7 +430,7 @@ def test_local_mac_worker_and_webui_chain() -> None:
                         break
                     time.sleep(0.05)
                 assert new_session['status'] == 'succeeded', new_session
-                assert worker.registry.tasks[new_session['id']].stdin_text == 'build a fresh local task'
+                assert worker.registry.tasks[new_session['id']].stdin_text == '/goal build a fresh local task'
                 assert Path(worker.registry.tasks[new_session['id']].workspace) == new_session_dir.resolve()
                 try:
                     http_json(base, '/api/tasks/import-local', 'POST', {
@@ -674,6 +674,7 @@ def test_http_terminal_continue_uses_source_session() -> None:
             source = http_json(base, '/api/tasks', 'POST', {
                 'title': 'terminal-source',
                 'prompt': 'hi',
+                'auto_continue_goal': False,
                 'model': 'gpt-5.6-luna',
                 'reasoning_effort': 'low',
                 'fast_mode': True,

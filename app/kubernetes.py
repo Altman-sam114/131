@@ -12,6 +12,7 @@ from typing import Any
 
 from .config import Settings
 from .models import Task
+from .workbench import execution_prompt
 
 KUBECTL_TIMEOUT_SECONDS = 30
 
@@ -121,7 +122,7 @@ def build_pod_manifest(task: Task, settings: Settings) -> dict[str, Any]:
     env_map: dict[str, str] = {
         "CODEX_TASK_ID": task.id,
         "CODEX_TASK_TITLE": task.title,
-        "CODEX_PROMPT": task.prompt,
+        "CODEX_PROMPT": execution_prompt(task),
         "CODEX_WORKDIR": workspace_mount,
         "CODEX_NETWORK_MODE": str(network.get("mode") or "cluster"),
         **settings.extra_env,
